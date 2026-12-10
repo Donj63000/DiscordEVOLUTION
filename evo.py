@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from io import BytesIO
 import logging
 import re
 import time
@@ -20,6 +21,8 @@ from utils.evo_admin import is_staff
 from utils.evo_operations import Approval, check_sources, confirmation_choice, private_by_default
 from utils.evo_safety import ToolContext, clean, output_text
 from utils.evo_exo import share_session, revoke_session, clear_member_shares, clear_shares
+from utils.evo_images import ImageResult, ImageService, ImageSession, ImageSessions, ensure_image_access, image_intent
+from utils.evo_image_ui import ImageActions
 
 log = logging.getLogger(__name__)
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -48,6 +51,8 @@ class EvoCog(commands.Cog):
         self._seen_triggers = OrderedDict()
         self._last_messages = OrderedDict()
         self._proposals = {}
+        self._images = None
+        self._image_sessions = ImageSessions()
 
     async def cog_load(self):
         self._cleanup_task = asyncio.create_task(self._cleanup(), name="evo-memory-expiry")
@@ -61,6 +66,7 @@ class EvoCog(commands.Cog):
                 before = time.monotonic() - 300
                 self._cooldowns = {k: v for k, v in self._cooldowns.items() if v > before}
                 self._purge_references()
+                self._image_sessions.purge()
         except asyncio.CancelledError:
             pass
 
@@ -77,6 +83,8 @@ class EvoCog(commands.Cog):
             discord.TextChannel, discord.Thread, discord.VoiceChannel, discord.StageChannel,
         )) or guild is None:
             raise EvoError("Utilise Evo dans un salon de discussion du serveur.")
+        if member is None:
+            raise EvoError("Le membre n'est plus accessible sur le serveur.")
         ctx = ToolContext(self.bot, guild, channel, member, config)
         ctx.check()
         return ctx
@@ -119,6 +127,102 @@ class EvoCog(commands.Cog):
             if now - updated >= lifetime:
                 self._last_messages.pop(key, None)
 
+    async def _images_ready(self):
+        await self._ready()
+        if self._images is None:
+            self._images = ImageService(self._configuration(), self.budget, self._image_sessions)
+        return self._images
+
+    def _interaction_sender(self, interaction, ctx):
+        sent = False
+
+        async def send(content, *, view=None, file=None):
+            nonlocal sent
+            options = {"view": view} if view is not None else {}
+            if not sent:
+                if file is not None:
+                    options["attachments"] = [file]
+                result = await interaction.edit_original_response(
+                    content=content, allowed_mentions=NO_MENTIONS, **options,
+                )
+                sent = True
+                return result
+            if file is not None:
+                options["file"] = file
+            return await interaction.followup.send(
+                content=content, allowed_mentions=NO_MENTIONS, suppress_embeds=True,
+                ephemeral=ctx.ephemeral, wait=True, **options,
+            )
+
+        return send
+
+    async def _publish_image(self, ctx, result, send):
+        await self.bot.ensure_evo_leadership()
+        await ensure_image_access(ctx, result.session)
+        if not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
+            raise EvoError("Le bot doit avoir la permission Joindre des fichiers dans ce salon.")
+        content = ("Voici ton image." if not result.reused else "Voici la dernière image, sans nouvelle génération.")
+        content += " Réponds pour la retoucher ou utilise les boutons."
+        if result.pending_usage:
+            content += " Le coût exact reste à confirmer et la réservation prévue reste comptée."
+        view = ImageActions(self, result.session, timeout=ctx.config.session_seconds)
+        file = discord.File(BytesIO(result.image.data), filename=result.image.filename)
+        try:
+            message = await send(content, view=view, file=file)
+        finally:
+            file.close()
+        self._image_sessions.remember(result.session, message)
+        self._remember_reply(ctx, message)
+
+    async def image_followup(self, interaction, key, token, question):
+        try:
+            if interaction.user.id != key[2]:
+                raise EvoError("Seul l'auteur de l'image peut utiliser ces boutons.")
+            guild = self.bot.get_guild(key[0])
+            channel = guild.get_channel_or_thread(key[1]) if guild else None
+            member = guild.get_member(key[2]) if guild else None
+            ctx = self._context(guild, channel, member)
+            ctx.ephemeral = len(key) == 4
+            entry = self._image_sessions.get(ctx.session_key)
+            if ctx.session_key != key or entry is None or entry.token != token:
+                raise EvoError("Cet échange d'images a expiré. Joins l'image de nouveau.")
+        except EvoError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True, allowed_mentions=NO_MENTIONS)
+            return
+        await interaction.response.defer(thinking=True, ephemeral=ctx.ephemeral)
+        await self._run(ctx, question, interaction.id, self._interaction_sender(interaction, ctx),
+                        image_mode="edit", image_token=token)
+
+    async def _private_image_reply(self, message):
+        reference = getattr(message, "reference", None)
+        if reference is None:
+            return False
+        key = self._image_sessions.reply_context(message.author.id, message.channel.id, reference.message_id)
+        if key is None or len(key) != 4:
+            return False
+        try:
+            guild = self.bot.get_guild(key[0])
+            channel = guild.get_channel_or_thread(key[1]) if guild else None
+            member = guild.get_member(key[2]) if guild else None
+            ctx = self._context(guild, channel, member)
+        except EvoError:
+            await message.reply("L'accès à l'échange d'origine n'est plus disponible.",
+                                mention_author=False, allowed_mentions=NO_MENTIONS)
+            return True
+        ctx.ephemeral = True
+        ctx.origin_message = message
+
+        async def send(content, *, view=None, file=None):
+            options = {"view": view} if view is not None else {}
+            if file is not None:
+                options["file"] = file
+            return await message.reply(content, mention_author=False, allowed_mentions=NO_MENTIONS, **options)
+
+        async with message.channel.typing():
+            await self._run(ctx, message.content, message.id, send,
+                            attachments=tuple(message.attachments), prompt_if_empty=True)
+        return True
+
     def _remember_reply(self, ctx, message, *, previous_parts=()):
         """Conserve les morceaux du dernier tour, sans rouvrir les tours précédents."""
         if message is None:
@@ -146,11 +250,11 @@ class EvoCog(commands.Cog):
         previous = self._cooldowns.get(user_key)
         return 0.0 if previous is None else max(0.0, cooldown + previous - time.monotonic())
 
-    async def _admit_request(self, ctx, question, send, deepen):
+    async def _admit_request(self, ctx, question, send, deepen, *, image_identity=()):
         """Je garde une seule question en attente par membre, pendant deux minutes au plus."""
         user_key = (ctx.guild.id, ctx.member.id)
         task = asyncio.current_task()
-        signature = (ctx.channel.id, " ".join(question.casefold().split()), deepen)
+        signature = (ctx.channel.id, " ".join(question.casefold().split()), deepen, image_identity)
         waiting = self._waiting.get(user_key)
         if self._active_questions.get(user_key) == signature:
             await send("Je traite déjà cette même question dans ce salon 🙂")
@@ -222,7 +326,8 @@ class EvoCog(commands.Cog):
         self._cooldowns[user_key] = time.monotonic()
         return True
 
-    async def _run(self, ctx, question, trigger_id, send, *, prompt_if_empty=False, deepen=False):
+    async def _run(self, ctx, question, trigger_id, send, *, prompt_if_empty=False, deepen=False,
+                   attachments=(), image_mode=None, image_token=None):
         """Je conserve les demandes et leurs salons sans dépasser les limites communes."""
         if trigger_id in self._seen_triggers:
             log.debug("evo duplicate trigger_id=%s", trigger_id)
@@ -231,23 +336,68 @@ class EvoCog(commands.Cog):
         while len(self._seen_triggers) > 2048:
             self._seen_triggers.popitem(last=False)
         user_key = (ctx.guild.id, ctx.member.id)
-        if len(question) > 1200 or (not question.strip() and not prompt_if_empty):
-            await send("Écris une question de 1 à 1 200 caractères.")
+        origin = ctx.origin_message
+        previous_image = self._image_sessions.get(ctx.session_key)
+        intent = image_mode or image_intent(
+            question, has_inputs=bool(attachments) or getattr(origin, "reference", None) is not None,
+            has_previous=previous_image is not None,
+        )
+        image_request = bool(intent or attachments)
+        maximum = 4000 if image_request else 1200
+        if len(question) > maximum or (not question.strip() and not prompt_if_empty and not attachments):
+            await send(f"Écris une demande de 1 à {maximum:,} caractères.".replace(",", " "))
             return
         task = asyncio.current_task()
         try:
-            if not await self._admit_request(ctx, question, send, deepen):
+            image_identity = (tuple(getattr(item, "id", None) for item in attachments), image_token) if image_request else ()
+            if not await self._admit_request(ctx, question, send, deepen, image_identity=image_identity):
                 return
             previous = self._proposals.get(user_key)
             if previous is not None:
                 previous.discard()
             async with asyncio.timeout(420):
                 await ctx.ensure_access()
+                if image_request:
+                    images = await self._images_ready()
+                    if not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
+                        raise EvoError("Le bot doit avoir la permission Joindre des fichiers dans ce salon.")
+                    if intent not in (None, "retrieve"):
+                        await send("Je prépare ton image. Cela peut prendre quelques minutes.")
+                    result = await images.handle(ctx, question, trigger_id, attachments=attachments,
+                                                 origin=origin, mode=intent, token=image_token)
+                    if isinstance(result, ImageResult):
+                        ctx.image_result = result
+                        await self._publish_image(ctx, result, send)
+                        return
+                    if isinstance(result, ImageSession):
+                        message = await send("Images reçues. Décris le montage ou la retouche souhaitée "
+                                             "en répondant à ce message. Elles seront transmises à OpenAI "
+                                             "pour cette retouche et conservées temporairement en mémoire.")
+                        self._image_sessions.remember(result, message)
+                        self._remember_reply(ctx, message)
+                        return
                 answer = self._local_answer(question, prompt_if_empty)
                 if answer is not None:
                     log.debug("evo local reply trigger_id=%s", trigger_id)
                 else:
                     agent = await self._ready()
+
+                    async def image_handler(*, prompt, mode, format, fond_transparent):
+                        images = await self._images_ready()
+                        if not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
+                            raise EvoError("Le bot doit avoir la permission Joindre des fichiers dans ce salon.")
+                        await send("Je prépare ton image. Cela peut prendre quelques minutes.")
+                        result = await images.handle(
+                            ctx, prompt, trigger_id, attachments=attachments, origin=origin,
+                            mode="edit" if mode == "retouche" else "generate",
+                            size=format, transparent=fond_transparent,
+                        )
+                        if not isinstance(result, ImageResult):
+                            raise EvoError("Joins une image et précise la retouche souhaitée.")
+                        ctx.image_result = result
+                        return "L'image a été créée et sera jointe à la réponse."
+
+                    ctx.image_handler = image_handler
                     options = {"deepen": True} if deepen else {}
                     answer = await agent.answer(ctx, question, trigger_id, **options)
                 await self.bot.ensure_evo_leadership()
@@ -255,6 +405,9 @@ class EvoCog(commands.Cog):
                 if ctx.before_publish:
                     ctx.before_publish()
                 check_sources(ctx)
+                if ctx.image_result is not None:
+                    await self._publish_image(ctx, ctx.image_result, send)
+                    return
                 if ctx.proposal is not None:
                     if len(self._proposals) >= 32:
                         raise EvoError("Trop de demandes attendent une confirmation. Réessaie dans deux minutes.")
@@ -279,7 +432,10 @@ class EvoCog(commands.Cog):
                     if not ctx.ephemeral and not ctx.digest_report:
                         reply_parts = self._remember_reply(ctx, message, previous_parts=reply_parts)
         except EvoError as exc:
-            if ctx.action_receipt and ctx.action_receipt.get("action_effectuee"):
+            if ctx.image_result is not None:
+                await send("L'image a été créée mais sa publication n'a pas abouti. "
+                           "Demande « renvoie la dernière image » pour la récupérer sans nouvelle génération.")
+            elif ctx.action_receipt and ctx.action_receipt.get("action_effectuee"):
                 await send("Ton action a été enregistrée. Son détail n'est plus partagé ici ; ne relance pas l'action.")
             else:
                 await send(output_text(str(exc), set()))
@@ -292,7 +448,10 @@ class EvoCog(commands.Cog):
             raise
         except Exception as exc:
             log.warning("evo request failed type=%s", type(exc).__name__)
-            if ctx.action_receipt and ctx.action_receipt.get("action_effectuee"):
+            if ctx.image_result is not None:
+                await send("L'image a été créée mais n'a pas pu être publiée. "
+                           "Demande « renvoie la dernière image » sans relancer la génération.")
+            elif ctx.action_receipt and ctx.action_receipt.get("action_effectuee"):
                 await send("Ton action a été enregistrée, mais sa réponse n'a pas pu être publiée complètement.")
             else:
                 await send("Je n'ai pas pu terminer cette recherche. Aucun appel supplémentaire n'est lancé.")
@@ -302,13 +461,18 @@ class EvoCog(commands.Cog):
                 self._active_questions.pop(user_key, None)
                 self._slot_changed.set()
 
-    @app_commands.command(name="evo", description="Pose une question, résume le serveur ou confie une action à Evo.")
+    @app_commands.command(name="evo", description="Discute avec Evo, crée ou retouche une image, ou confie-lui une tâche.")
     @app_commands.describe(question="Ta question dans ce salon, en langage naturel.",
                            approfondir="Autorise un spécialiste supplémentaire dans le même budget.",
-                           prive="Visible uniquement par toi. Automatique pour le Staff et les synthèses du serveur.")
+                           prive="Visible uniquement par toi. Automatique pour le Staff et les synthèses du serveur.",
+                           image1="Première photo à modifier ou à intégrer au montage.",
+                           image2="Deuxième référence pour le montage.", image3="Troisième référence.",
+                           image4="Quatrième référence.")
     @app_commands.guild_only()
-    async def evo(self, interaction: discord.Interaction, question: str, approfondir: bool = False,
-                  prive: bool | None = None):
+    async def evo(self, interaction: discord.Interaction, question: str = "", approfondir: bool = False,
+                  prive: bool | None = None, image1: discord.Attachment | None = None,
+                  image2: discord.Attachment | None = None, image3: discord.Attachment | None = None,
+                  image4: discord.Attachment | None = None):
         try:
             ctx = self._context(interaction.guild, interaction.channel, interaction.user)
         except EvoError as exc:
@@ -329,25 +493,20 @@ class EvoCog(commands.Cog):
         else:
             await interaction.response.defer(thinking=True)
 
-        sent = False
-        async def send(content, *, view=None):
-            nonlocal sent
-            options = {"view": view} if view is not None else {}
-            if not sent:
-                result = await interaction.edit_original_response(content=content, allowed_mentions=NO_MENTIONS, **options)
-                sent = True
-                return result
-            return await interaction.followup.send(content=content, allowed_mentions=NO_MENTIONS,
-                                                   suppress_embeds=True, ephemeral=ctx.ephemeral, wait=True, **options)
-
-        await self._run(ctx, question, interaction.id, send, deepen=approfondir)
+        images = tuple(item for item in (image1, image2, image3, image4) if item is not None)
+        options = {"attachments": images} if images else {}
+        await self._run(ctx, question, interaction.id, self._interaction_sender(interaction, ctx),
+                        deepen=approfondir, **options)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if (self._closed or not enabled_flag("EVO_ENABLED")
-                or message.author.bot or message.webhook_id or not message.content or self.bot.user is None):
+                or message.author.bot or message.webhook_id or self.bot.user is None
+                or not message.content and not getattr(message, "attachments", ())):
             return
         if message.guild is None:
+            if await self._private_image_reply(message):
+                return
             choice = confirmation_choice(message.content)
             if choice is not None and message.reference:
                 for proposal in tuple(self._proposals.values()):
@@ -392,8 +551,10 @@ class EvoCog(commands.Cog):
         log.debug("evo message trigger_id=%s mentioned=%s replied=%s",
                   message.id, mentioned, replied)
 
-        async def send(content, *, view=None):
+        async def send(content, *, view=None, file=None):
             options = {"view": view} if view is not None else {}
+            if file is not None:
+                options["file"] = file
             if ctx.ephemeral:
                 try:
                     return await ctx.member.send(content, allowed_mentions=NO_MENTIONS,
@@ -405,7 +566,9 @@ class EvoCog(commands.Cog):
 
         async with message.channel.typing():
             try:
-                await self._run(ctx, question, message.id, send, prompt_if_empty=mentioned or named)
+                images = tuple(getattr(message, "attachments", ()))
+                options = {"attachments": images} if images else {}
+                await self._run(ctx, question, message.id, send, prompt_if_empty=mentioned or named, **options)
             except EvoError:
                 await message.reply("Je n’ai pas pu t’envoyer de message privé. Utilise /evo dans ce salon.",
                                     mention_author=False, allowed_mentions=NO_MENTIONS)
@@ -454,6 +617,7 @@ class EvoCog(commands.Cog):
         await asyncio.gather(*tasks, return_exceptions=True)
         if self.agent:
             self.agent.sessions.forget(interaction.guild.id, interaction.user.id)
+        self._image_sessions.forget(interaction.guild.id, interaction.user.id)
         clear_member_shares(self.bot, interaction.guild.id, interaction.user.id)
         for key in list(self._last_messages):
             if key[0] == interaction.guild.id and key[2] == interaction.user.id:
@@ -514,6 +678,8 @@ class EvoCog(commands.Cog):
                 f"Web normal : {web_normal or 'configurée, sous réserve du budget disponible'}\n"
                 f"Web approfondi : {web_deep or 'configurée, sous réserve du budget disponible'}\n"
                 f"Taille réponse : {config.response_chars} unités UTF-16\n"
+                f"Images dans ce mois : {data.get('image_calls', 0)} appels · "
+                f"{data.get('image_used_nano', 0)/NANO:.4f} USD inclus dans le total\n"
                 "Compteur prudent (marge de 15 %), pas facture réelle ni montant en euros. "
                 "Il couvre /evo et les échanges avec Evo. "
                 "Aucun compteur ne peut être remis à zéro via Discord."
@@ -534,6 +700,7 @@ class EvoCog(commands.Cog):
         if budget:
             budget.invalidate()
         self._last_messages.clear()
+        self._image_sessions.clear()
         for proposal in tuple(self._proposals.values()):
             proposal.discard()
         clear_shares(self.bot)
@@ -542,6 +709,9 @@ class EvoCog(commands.Cog):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        images, self._images = self._images, None
+        if images:
+            await images.close()
         if agent:
             agent.sessions.clear()
             try:

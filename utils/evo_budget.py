@@ -10,6 +10,8 @@ import re
 import uuid
 
 from utils.evo_config import EvoConfig, EvoError, MODEL
+from utils.evo_image_config import ImageConfig
+from utils.evo_image_pricing import IMAGE_MODELS, quote_image
 
 log = logging.getLogger(__name__)
 INPUT_NANO_PER_TOKEN = 2500
@@ -58,6 +60,27 @@ def _empty_bucket():
     return {"used": 0, "calls": 0, "blocked": False}
 
 
+def _usage_cost(model, input_tokens, output_tokens, web_calls=0, image_input_tokens=None):
+    if model in IMAGE_MODELS:
+        if (type(input_tokens) is not int or type(image_input_tokens) is not int
+                or not 0 <= image_input_tokens <= input_tokens <= 2_000_000
+                or type(web_calls) is not int or web_calls != 0):
+            raise EvoError("Comptage des images incohérent.")
+        return quote_image(input_tokens - image_input_tokens, image_input_tokens,
+                           output_tokens, model=model)
+    if image_input_tokens is not None:
+        raise EvoError("Ce modèle ne permet pas de comptabiliser des images générées.")
+    return quote(input_tokens, output_tokens, web_calls, model=model)
+
+
+def _apply_usage(record, actual, usage):
+    record.update(charged=actual, input_tokens=usage[0], output_tokens=usage[1])
+    if len(usage) > 2 and usage[2]:
+        record["web_calls"] = usage[2]
+    if len(usage) > 3 and usage[3] is not None:
+        record["image_input_tokens"] = usage[3]
+
+
 def validate_snapshot(payload, guild_id: int) -> dict:
     """Je recalcule chaque compteur depuis les réservations conservées."""
     try:
@@ -82,8 +105,8 @@ def validate_snapshot(payload, guild_id: int) -> dict:
         for identifier, record in records.items():
             if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier)
                     or not isinstance(record, dict) or not record_fields <= set(record)
-                    or set(record) - record_fields - {"model", "web_calls"}
-                    or record.get("model", MODEL) != MODEL):
+                    or set(record) - record_fields - {"model", "web_calls", "image_input_tokens"}
+                    or record.get("model", MODEL) not in {MODEL, *IMAGE_MODELS}):
                 raise ValueError("reservation")
             request_key = record["request_key"]
             if (not isinstance(request_key, str) or not 1 <= len(request_key) <= 200
@@ -103,13 +126,15 @@ def validate_snapshot(payload, guild_id: int) -> dict:
                 raise ValueError("web usage")
             charged = record["charged"]
             if charged is None:
-                if record["input_tokens"] is not None or record["output_tokens"] is not None or web_calls:
+                if (record["input_tokens"] is not None or record["output_tokens"] is not None
+                        or web_calls or "image_input_tokens" in record):
                     raise ValueError("pending usage")
                 amount = record["maximum"]
             else:
                 if (not _nonnegative(charged)
-                        or charged != quote(record["input_tokens"], record["output_tokens"], web_calls,
-                                            model=record.get("model", LEGACY_MODEL))):
+                        or charged != _usage_cost(record.get("model", LEGACY_MODEL),
+                                                  record["input_tokens"], record["output_tokens"],
+                                                  web_calls, record.get("image_input_tokens"))):
                     raise ValueError("charged usage")
                 amount = charged
             for bucket in (month, day, user):
@@ -177,7 +202,7 @@ class Budget:
                 if self._release_attempts.get(identifier) == record:
                     continue
                 raise EvoError("Des réservations ont disparu de #console : appels IA bloqués.")
-            immutable = set(record) - {"charged", "input_tokens", "output_tokens"}
+            immutable = set(record) - {"charged", "input_tokens", "output_tokens", "web_calls", "image_input_tokens"}
             if (record.get("model") != current.get("model") or any(record[key] != current.get(key) for key in immutable)
                     or record["charged"] is not None and record != current):
                 raise EvoError("Une réservation confirmée a changé dans #console : appels IA bloqués.")
@@ -248,18 +273,18 @@ class Budget:
             record = candidate["reservations"].get(identifier)
             if record is None:
                 raise EvoError("La réservation d'une anomalie fournisseur a disparu : IA bloquée.")
-            actual = quote(*usage, model=record.get("model", LEGACY_MODEL))
+            actual = _usage_cost(record.get("model", LEGACY_MODEL), *usage)
             if record["charged"] is not None:
-                if (record["input_tokens"], record["output_tokens"], record.get("web_calls", 0)) != (
+                if (record["input_tokens"], record["output_tokens"], record.get("web_calls", 0),
+                    record.get("image_input_tokens")) != (
                     usage[0], usage[1], usage[2] if len(usage) > 2 else 0,
+                    usage[3] if len(usage) > 3 else None,
                 ):
                     raise EvoError("Une anomalie fournisseur contredit le registre : IA bloquée.")
                 continue
             for name in (record["month_bucket"], record["day_bucket"], record["user_bucket"]):
                 candidate["buckets"][name]["used"] += actual - record["maximum"]
-            record.update(charged=actual, input_tokens=usage[0], output_tokens=usage[1])
-            if len(usage) > 2 and usage[2]:
-                record["web_calls"] = usage[2]
+            _apply_usage(record, actual, usage)
         for month in self._safety["months"]:
             candidate["buckets"].setdefault(month, _empty_bucket())["blocked"] = True
         if candidate != state:
@@ -320,7 +345,18 @@ class Budget:
         return now, month, day, user
 
     async def reserve(self, request_key: str, user_key: str, maximum: int) -> str:
-        if type(maximum) is not int or not 0 < maximum <= self.config.request_nano:
+        return await self._reserve(request_key, user_key, maximum, MODEL, self.config.request_nano)
+
+    async def reserve_image(self, request_key: str, user_key: str, maximum: int,
+                            settings: ImageConfig) -> str:
+        if not isinstance(settings, ImageConfig) or not settings.enabled:
+            raise EvoError("La génération d'images est désactivée.")
+        return await self._reserve(request_key, user_key, maximum, settings.model,
+                                   settings.request_nano, settings.user_daily_calls)
+
+    async def _reserve(self, request_key, user_key, maximum, model, request_limit,
+                       image_daily_calls=None):
+        if type(maximum) is not int or not 0 < maximum <= request_limit:
             raise EvoError("Cette demande dépasse le plafond de coût par requête.")
         if not isinstance(request_key, str) or not 1 <= len(request_key) <= 200:
             raise EvoError("Identifiant de demande invalide.")
@@ -339,6 +375,11 @@ class Budget:
                 raise BudgetLimitError("Le petit budget IA de la journée est atteint.")
             if personal["calls"] >= self.config.user_daily_calls:
                 raise BudgetLimitError("Tu as atteint ton quota IA du jour. Il se renouvelle à minuit UTC.")
+            if image_daily_calls is not None:
+                image_count = sum(r["user_bucket"] == user and r.get("model") in IMAGE_MODELS
+                                  for r in state["reservations"].values())
+                if image_count >= image_daily_calls:
+                    raise BudgetLimitError("Tu as atteint ton quota d'images du jour. Il se renouvelle à minuit UTC.")
             candidate = copy.deepcopy(state)
             for name in (month, day, user):
                 bucket = candidate["buckets"].setdefault(name, _empty_bucket())
@@ -346,7 +387,7 @@ class Budget:
                 bucket["calls"] += 1
             identifier = uuid.uuid4().hex
             candidate["reservations"][identifier] = {
-                "model": MODEL, "request_key": request_key, "month_bucket": month, "day_bucket": day,
+                "model": model, "request_key": request_key, "month_bucket": month, "day_bucket": day,
                 "user_bucket": user, "maximum": maximum, "charged": None,
                 "input_tokens": None, "output_tokens": None, "created_at": now.isoformat(),
             }
@@ -394,6 +435,14 @@ class Budget:
             return record["maximum"]
 
     async def settle(self, identifier: str, input_tokens: int, output_tokens: int, *, web_calls: int = 0) -> None:
+        await self._settle(identifier, input_tokens, output_tokens, web_calls=web_calls)
+
+    async def settle_image(self, identifier: str, text_tokens: int, image_tokens: int,
+                           output_tokens: int) -> None:
+        await self._settle(identifier, text_tokens, output_tokens, image_tokens=image_tokens)
+
+    async def _settle(self, identifier, input_tokens, output_tokens, *, web_calls=0,
+                      image_tokens=None):
         async with self._lock:
             self._unsubmitted.discard(identifier)
             self._release_attempts.pop(identifier, None)
@@ -402,22 +451,28 @@ class Budget:
             record = state["reservations"].get(identifier)
             if record is None:
                 raise EvoError("Réservation introuvable : génération suivante bloquée.")
+            if image_tokens is not None:
+                quote_image(input_tokens, image_tokens, output_tokens,
+                            model=record.get("model", LEGACY_MODEL))
+                input_tokens += image_tokens
+            usage = (input_tokens, output_tokens, web_calls, image_tokens)
+            actual = _usage_cost(record.get("model", LEGACY_MODEL), *usage)
             if record["charged"] is not None:
+                if record.get("model") in IMAGE_MODELS and (
+                    record["input_tokens"], record["output_tokens"], record.get("web_calls", 0),
+                    record.get("image_input_tokens"),
+                ) != usage:
+                    raise EvoError("Le comptage des images contredit une réservation déjà confirmée.")
                 return
-            actual = quote(input_tokens, output_tokens, web_calls, model=record.get("model", LEGACY_MODEL))
             candidate = copy.deepcopy(state)
             delta = actual - record["maximum"]
             for name in (record["month_bucket"], record["day_bucket"], record["user_bucket"]):
                 candidate["buckets"][name]["used"] += delta
-            candidate["reservations"][identifier].update(
-                charged=actual, input_tokens=input_tokens, output_tokens=output_tokens,
-            )
-            if web_calls:
-                candidate["reservations"][identifier]["web_calls"] = web_calls
+            _apply_usage(candidate["reservations"][identifier], actual, usage)
             anomaly = actual > record["maximum"]
             if anomaly:
                 candidate["buckets"][record["month_bucket"]]["blocked"] = True
-                self._remember_safety(record["month_bucket"], identifier, (input_tokens, output_tokens, web_calls))
+                self._remember_safety(record["month_bucket"], identifier, usage)
             await self._commit(candidate, expected_revision=state["revision"])
             if anomaly:
                 self._clear_safety()
@@ -459,6 +514,7 @@ class Budget:
             monthly = self._state["buckets"].get(month, _empty_bucket())
             daily = self._state["buckets"].get(day, _empty_bucket())
             records = [r for r in self._state["reservations"].values() if r["month_bucket"] == month]
+            images = [r for r in records if r.get("model") in IMAGE_MODELS]
             return {
                 "month": month[6:], "used_nano": monthly["used"], "day_nano": daily["used"],
                 "calls": monthly["calls"], "blocked": monthly["blocked"],
@@ -466,6 +522,12 @@ class Budget:
                 "input_tokens": sum(r["input_tokens"] or 0 for r in records),
                 "output_tokens": sum(r["output_tokens"] or 0 for r in records),
                 "limit_nano": self.config.monthly_nano,
+                "image_calls": len(images),
+                "image_used_nano": sum(r["maximum"] if r["charged"] is None else r["charged"] for r in images),
+                "image_pending_nano": sum(r["maximum"] for r in images if r["charged"] is None),
+                "image_day_calls": sum(r["day_bucket"] == day for r in images),
+                "image_day_nano": sum(r["maximum"] if r["charged"] is None else r["charged"]
+                                      for r in images if r["day_bucket"] == day),
             }
 
     async def close(self):

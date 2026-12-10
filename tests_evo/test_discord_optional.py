@@ -21,7 +21,11 @@ class DiscordRegistrationTests(unittest.IsolatedAsyncioTestCase):
             names = {cmd.name for cmd in bot.tree.get_commands()}
             self.assertTrue({"evo", "evo-budget", "evo-oublier", "evo-exo"} <= names)
             evo = bot.tree.get_command("evo")
-            self.assertEqual([p.name for p in evo.parameters], ["question", "approfondir", "prive"])
+            self.assertEqual([p.name for p in evo.parameters],
+                             ["question", "approfondir", "prive", "image1", "image2", "image3", "image4"])
+            self.assertFalse(evo.parameters[0].required)
+            self.assertTrue(all(parameter.type == discord.AppCommandOptionType.attachment
+                                and not parameter.required for parameter in evo.parameters[3:]))
             self.assertFalse(evo.parameters[1].required)
             self.assertEqual([p.name for p in bot.tree.get_command("evo-exo").parameters], ["partager"])
             self.assertTrue(evo.guild_only)

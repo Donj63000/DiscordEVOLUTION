@@ -158,6 +158,9 @@ class ToolContext:
     origin_message: object | None = None
     inspected_staff: bool = False
     inspected_channels: set[int] = field(default_factory=set)
+    image_handler: object | None = None
+    image_result: object | None = None
+    image_requires_history: bool = False
 
     @property
     def session_key(self):
