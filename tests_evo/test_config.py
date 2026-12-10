@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from tests_evo.helpers import Guild
-from utils.evo_config import EvoConfig, EvoError, resolve_console_channel
+from utils.evo_config import NANO, EvoConfig, EvoError, resolve_console_channel
 
 
 class ConfigTests(unittest.TestCase):
@@ -32,6 +32,21 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {"EVO_GUILD_ID": "9"}):
             with self.assertRaisesRegex(EvoError, "accessible"):
                 EvoConfig.from_env(guilds=[self.guild])
+
+    def test_budgets_accept_their_upper_limits(self):
+        limits = {"EVO_REQUEST_USD": "5.00", "EVO_DAILY_USD": "5.00", "EVO_MONTHLY_USD": "50.00"}
+        with patch.dict(os.environ, limits):
+            settings = EvoConfig.from_env(guilds=[self.guild])
+        self.assertEqual(settings.daily_nano, 5 * NANO)
+        self.assertEqual(settings.monthly_nano, 50 * NANO)
+        self.assertEqual(settings.request_nano, 5 * NANO)
+
+    def test_budget_values_above_each_upper_limit_are_rejected(self):
+        limits = {"EVO_REQUEST_USD": "5", "EVO_DAILY_USD": "5", "EVO_MONTHLY_USD": "50"}
+        for key, limit in limits.items():
+            with self.subTest(key=key), patch.dict(os.environ, {**limits, key: limit + ".000001"}):
+                with self.assertRaisesRegex(EvoError, key):
+                    EvoConfig.from_env(guilds=[self.guild])
 
     def test_optional_allowlist_and_history_restrictions(self):
         with patch.dict(os.environ, {"EVO_HISTORY_CHANNEL_IDS": "30"}):

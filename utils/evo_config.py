@@ -159,9 +159,9 @@ class EvoConfig:
         channels = ids("EVO_CHANNEL_IDS")
         settings = cls(
             guild_id=guild_id, channel_ids=channels, api_key=key,
-            monthly_nano=money("EVO_MONTHLY_USD", "2.00", "20"),
-            daily_nano=money("EVO_DAILY_USD", "0.12", "2"),
-            request_nano=money("EVO_REQUEST_USD", "0.12", "2"),
+            monthly_nano=money("EVO_MONTHLY_USD", "2.00", "50"),
+            daily_nano=money("EVO_DAILY_USD", "0.12", "5"),
+            request_nano=money("EVO_REQUEST_USD", "0.12", "5"),
             max_input=integer("EVO_MAX_INPUT_TOKENS", 16000, 2000, 48000),
             max_output=integer("EVO_MAX_OUTPUT_TOKENS", 900, 200, 2000),
             reasoning_effort=os.getenv("EVO_REASONING_EFFORT", "xhigh").strip().lower(),
