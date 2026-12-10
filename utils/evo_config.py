@@ -8,7 +8,7 @@ import logging
 
 from utils.channel_resolver import resolve_text_channel
 
-MODEL = "gpt-5.6-luna"
+MODEL = "gpt-6.2-sol"
 NANO = 1_000_000_000
 log = logging.getLogger(__name__)
 
@@ -77,12 +77,12 @@ class EvoConfig:
     model: str = MODEL
     monthly_nano: int = 2 * NANO
     daily_nano: int = 120_000_000
-    request_nano: int = 15_000_000
-    max_input: int = 7500
-    max_output: int = 400
-    reasoning_effort: str = "high"
-    analysis_tokens: int = 3000
-    writer_tokens: int = 3000
+    request_nano: int = 120_000_000
+    max_input: int = 16000
+    max_output: int = 900
+    reasoning_effort: str = "xhigh"
+    analysis_tokens: int = 4096
+    writer_tokens: int = 4096
     specialist_tokens: int = 1800
     max_calls: int = 3
     deep_max_calls: int = 3
@@ -98,6 +98,7 @@ class EvoConfig:
     knowledge_path: str = "config/evo_knowledge.json"
     web_search_enabled: bool = False
     response_chars: int = 6000
+    chat_channels: frozenset[int] = frozenset()
 
     def web_search_unavailable_reason(self, *, call_limit: int | None = None) -> str | None:
         """Une option Web inutilisable ne doit pas arrêter les outils locaux.
@@ -108,8 +109,12 @@ class EvoConfig:
         if not self.web_search_enabled:
             return "désactivée par le Staff (EVO_WEB_SEARCH_ENABLED=0)"
         reasons = []
-        if self.request_nano < 30_000_000:
-            reasons.append("EVO_REQUEST_USD doit être au moins 0.03")
+        from utils.evo_budget import quote
+        from utils.evo_search import SEARCH_INPUT_HEADROOM
+        minimum = (quote(self.max_input + 64, self.output_limit("writer"))
+                   + quote(SEARCH_INPUT_HEADROOM + 65, self.output_limit("analysis"), 1))
+        if self.request_nano < minimum:
+            reasons.append(f"EVO_REQUEST_USD insuffisant pour le Web (minimum théorique {minimum/NANO:.6f} USD)")
         limit = self.max_calls if call_limit is None else call_limit
         if limit < 3:
             reasons.append("au moins 3 générations sont nécessaires dans ce mode")
@@ -117,12 +122,12 @@ class EvoConfig:
 
     def output_limit(self, role: str) -> int:
         """Je borne ensemble les tokens de raisonnement et de texte de chaque rôle."""
-        if self.reasoning_effort not in {"none", "low", "medium", "high"}:
-            raise EvoError("EVO_REASONING_EFFORT doit être none, low, medium ou high.")
+        if self.reasoning_effort not in {"low", "medium", "high", "xhigh", "max"}:
+            raise EvoError("EVO_REASONING_EFFORT doit être low, medium, high, xhigh ou max.")
         limits = {
-            "analysis": (self.analysis_tokens, 800, 4000),
-            "verification": (self.analysis_tokens, 800, 4000),
-            "writer": (self.writer_tokens, 800, 4000),
+            "analysis": (self.analysis_tokens, 800, 12000),
+            "verification": (self.analysis_tokens, 800, 12000),
+            "writer": (self.writer_tokens, 800, 12000),
             "specialist": (self.specialist_tokens, 500, 3000),
         }
         if role not in limits:
@@ -130,14 +135,12 @@ class EvoConfig:
         value, low, high = limits[role]
         if type(value) is not int or not low <= value <= high:
             raise EvoError("Limite de raisonnement IA invalide.")
-        if self.reasoning_effort == "none":
-            return min(self.specialist_output, self.max_output) if role == "specialist" else self.max_output
         return value
 
     @classmethod
     def from_env(cls, *, guilds=()) -> "EvoConfig":
         if os.getenv("EVO_MODEL", MODEL).strip() != MODEL:
-            raise EvoError("EVO_MODEL doit rester gpt-5.6-luna : aucun remplacement payant automatique.")
+            raise EvoError("Configure EVO_MODEL=gpt-6.2-sol et vérifie les plafonds de dépenses avant la migration.")
         key = os.getenv("OPENAI_API_KEY", "").strip()
         if not key:
             raise EvoError("OPENAI_API_KEY manque dans la configuration Render.")
@@ -158,12 +161,12 @@ class EvoConfig:
             guild_id=guild_id, channel_ids=channels, api_key=key,
             monthly_nano=money("EVO_MONTHLY_USD", "2.00", "20"),
             daily_nano=money("EVO_DAILY_USD", "0.12", "2"),
-            request_nano=money("EVO_REQUEST_USD", "0.015", "0.05"),
-            max_input=integer("EVO_MAX_INPUT_TOKENS", 7500, 2000, 12000),
-            max_output=integer("EVO_MAX_OUTPUT_TOKENS", 400, 200, 1400),
-            reasoning_effort=os.getenv("EVO_REASONING_EFFORT", "high").strip().lower(),
-            analysis_tokens=integer("EVO_ANALYSIS_MAX_OUTPUT_TOKENS", 3000, 800, 4000),
-            writer_tokens=integer("EVO_WRITER_MAX_OUTPUT_TOKENS", 3000, 800, 4000),
+            request_nano=money("EVO_REQUEST_USD", "0.12", "2"),
+            max_input=integer("EVO_MAX_INPUT_TOKENS", 16000, 2000, 48000),
+            max_output=integer("EVO_MAX_OUTPUT_TOKENS", 900, 200, 2000),
+            reasoning_effort=os.getenv("EVO_REASONING_EFFORT", "xhigh").strip().lower(),
+            analysis_tokens=integer("EVO_ANALYSIS_MAX_OUTPUT_TOKENS", 4096, 800, 12000),
+            writer_tokens=integer("EVO_WRITER_MAX_OUTPUT_TOKENS", 4096, 800, 12000),
             specialist_tokens=integer("EVO_SPECIALIST_MAX_OUTPUT_TOKENS", 1800, 500, 3000),
             max_calls=integer("EVO_MAX_MODEL_CALLS", 3, 2, 6),
             deep_max_calls=integer("EVO_MAX_DEEP_MODEL_CALLS", 3, 2, 6),
@@ -171,6 +174,7 @@ class EvoConfig:
             user_daily_calls=integer("EVO_USER_DAILY_CALLS", 60, 1, 180),
             cooldown=integer("EVO_COOLDOWN_SECONDS", 12, 5, 300),
             history_channels=ids("EVO_HISTORY_CHANNEL_IDS"),
+            chat_channels=ids("EVO_CHAT_CHANNEL_IDS"),
             public_member_data=flag("EVO_PUBLIC_MEMBER_DATA"),
             public_job_data=flag("EVO_PUBLIC_JOB_DATA"),
             web_search_enabled=flag("EVO_WEB_SEARCH_ENABLED"),
@@ -182,6 +186,8 @@ class EvoConfig:
             raise EvoError("Les plafonds doivent respecter requête ≤ jour ≤ mois.")
         if settings.channel_ids and not settings.history_channels <= settings.channel_ids:
             raise EvoError("EVO_HISTORY_CHANNEL_IDS doit être inclus dans EVO_CHANNEL_IDS.")
+        if settings.channel_ids and not settings.chat_channels <= settings.channel_ids:
+            raise EvoError("EVO_CHAT_CHANNEL_IDS doit être inclus dans EVO_CHANNEL_IDS.")
         web_reason = settings.web_search_unavailable_reason()
         if settings.web_search_enabled and web_reason:
             log.warning("evo web search unavailable mode=normal: %s ; autres fonctions conservées", web_reason)

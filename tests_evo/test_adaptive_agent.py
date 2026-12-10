@@ -59,7 +59,7 @@ class AdaptiveAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([payload["tool_choice"] for payload in self.transport.calls], ["required", "auto", "none"])
         self.assertEqual(snapshots[0]["pending_nano"], quote(self.config.max_input + 64, 3000))
         self.assertEqual(snapshots[0]["calls"], 3)
-        self.assertTrue(all(payload["reasoning"] == {"effort": "high"} for payload in self.transport.calls))
+        self.assertTrue(all(payload["reasoning"] == {"effort": "xhigh"} for payload in self.transport.calls))
         self.assertTrue(all(tool["name"] not in MUTATING_TOOLS for tool in self.transport.calls[1]["tools"]))
         self.assertIn(second[0], self.transport.calls[-1]["input"])
         self.assertEqual((await self.budget.status())["pending_nano"], 0)
@@ -102,7 +102,7 @@ class AdaptiveAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.budget.status())["used_nano"], 3 * quote(800, 60))
 
     async def test_tight_envelope_skips_verification_without_reserving_an_extra_call(self):
-        self.config = config(request_nano=9_000_000)
+        self.config = config(request_nano=70_000_000)
         self.budget.config = self.config
         agent = self.agent([response([function("guilde", {})]), answer("Réponse finale.")])
         await agent.answer(context(self.config), "La guilde", 6)

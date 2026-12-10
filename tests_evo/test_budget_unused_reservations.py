@@ -45,7 +45,7 @@ class UnusedReservationTests(unittest.IsolatedAsyncioTestCase):
         await self.budget.store.save(candidate, expected_revision=payload["revision"])
 
     async def test_unused_release_returns_budget_and_call_quota(self):
-        used = await self.reserve("used")
+        used = await self.reserve("used", maximum=500000)
         unused = await self.reserve()
         await self.budget.mark_submitted(used)
         await self.budget.settle(used, 100, 10)
@@ -83,7 +83,7 @@ class UnusedReservationTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_pending(100000, 1)
 
     async def test_settled_reservation_cannot_start_another_generation(self):
-        identifier = await self.reserve()
+        identifier = await self.reserve(maximum=500000)
         await self.budget.settle(identifier, 100, 10)
         with self.assertRaises(EvoError):
             await self.budget.mark_submitted(identifier)
@@ -266,14 +266,14 @@ class UnusedReservationTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_pending(100000, 1)
 
     async def test_failed_settlement_does_not_restore_release_proof(self):
-        identifier = await self.reserve()
+        identifier = await self.reserve(maximum=500000)
         self.console.write_error = RuntimeError("offline")
         with self.assertRaises(EvoError):
             await self.budget.settle(identifier, 100, 10)
         self.console.write_error = None
         with self.assertRaises(EvoError):
             await self.budget.release_unsubmitted(identifier)
-        await self.assert_pending(100000, 1)
+        await self.assert_pending(500000, 1)
 
     async def test_leadership_loss_blocks_release_without_publishing_change(self):
         identifier = await self.reserve()

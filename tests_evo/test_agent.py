@@ -35,7 +35,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         payload = self.transport.calls[1]
         result_items = [x for x in payload["input"] if x.get("type") == "function_call_output"]
         self.assertEqual(json.loads(result_items[0]["output"])["nom"], "Evolution Test")
-        self.assertEqual(payload["reasoning"]["effort"], "high")
+        self.assertEqual(payload["reasoning"]["effort"], "xhigh")
         self.assertFalse(payload["store"])
         self.assertIn("Réponse dans le salon courant", payload["instructions"])
         self.assertTrue(all(t["type"] == "function" for t in payload["tools"]))
@@ -322,7 +322,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_count_endpoint_payload(self):
         transport = OpenAITransport(config())
         transport._post = AsyncMock(return_value={"input_tokens": 1000})
-        payload = {"model": "gpt-5.6-luna", "input": [], "instructions": "text",
+        payload = {"model": "gpt-6.2-sol", "input": [], "instructions": "text",
                    "tools": [], "max_output_tokens": 600, "store": False}
         self.assertEqual(await transport.count(payload), 1000)
         path, body = transport._post.call_args.args
@@ -335,7 +335,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         for value in (None, True, -1, 9000, "123"):
             transport._post = AsyncMock(return_value={"input_tokens": value})
             with self.subTest(value=value), self.assertRaises(EvoError):
-                await transport.count({"model": "gpt-5.6-luna", "input": []})
+                await transport.count({"model": "gpt-6.2-sol", "input": []})
 
 
 if __name__ == "__main__":

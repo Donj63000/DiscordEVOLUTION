@@ -34,7 +34,7 @@ def test_web_misconfiguration_preserves_configuration_and_budget(amount, calls, 
     ({"web_search_enabled": False}, "désactivée"),
     ({"web_search_enabled": True, "request_nano": 15_000_000}, "EVO_REQUEST_USD"),
     ({"web_search_enabled": True, "request_nano": 30_000_000, "max_calls": 2}, "3 générations"),
-    ({"web_search_enabled": True, "request_nano": 30_000_000, "max_calls": 3}, None),
+    ({"web_search_enabled": True, "request_nano": 200_000_000, "max_calls": 3}, None),
 ])
 def test_web_availability_is_explicit(settings, expected):
     reason = config(**settings).web_search_unavailable_reason()
@@ -56,8 +56,8 @@ def test_really_invalid_or_inconsistent_settings_remain_errors(env):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("settings", [
-    config(web_search_enabled=True, request_nano=15_000_000),
-    config(web_search_enabled=True, request_nano=30_000_000, max_calls=2),
+    config(web_search_enabled=True, request_nano=15_000_000, analysis_tokens=800, writer_tokens=800),
+    config(web_search_enabled=True, request_nano=30_000_000, max_calls=2, analysis_tokens=1200, writer_tokens=1200),
 ])
 async def test_local_tools_still_work_without_offering_unavailable_web(settings):
     budget = await create_budget(settings)
@@ -101,7 +101,7 @@ async def test_provider_rejects_hosted_search_with_insufficient_static_budget_be
 
 @pytest.mark.asyncio
 async def test_deep_mode_uses_its_own_generation_limit_without_raising_normal_limit():
-    settings = config(web_search_enabled=True, request_nano=40_000_000, max_calls=2, deep_max_calls=3)
+    settings = config(web_search_enabled=True, request_nano=200_000_000, max_calls=2, deep_max_calls=3)
     assert settings.web_search_unavailable_reason() is not None
     assert settings.web_search_unavailable_reason(call_limit=3) is None
     budget = await create_budget(settings)

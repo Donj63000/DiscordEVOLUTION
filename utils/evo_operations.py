@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+import asyncio
+from copy import copy
+from dataclasses import dataclass
+import json
+import logging
+import re
+import time
+
+import discord
+
+from utils.dofus_wiki import search_key
+from utils.evo_admin import (
+    admin_read, admin_read_schemas, admin_read_valid, admin_schemas, execute_admin, is_staff, prepare_admin,
+)
+from utils.evo_commands import command_schemas, execute_command, prepare_command
+from utils.evo_config import EvoError
+from utils.evo_digest import digest_channels, digest_valid, guild_digest
+from utils.evo_messages import utf16_length
+from utils.evo_safety import clean, json_text, output_text, parse_arguments
+from utils.evo_tools import number, text, tool
+
+log = logging.getLogger(__name__)
+NO_MENTIONS = discord.AllowedMentions.none()
+READS = {
+    spec["schema"]["name"]: spec["schema"]
+    for spec in (
+        tool("actualites_discord", "Discussions Discord, annonces et faits récents. Par défaut 3 jours, "
+             "recherche et salon vides pour l'ensemble. Sinon mots-clés précis et nom ou ID du salon.",
+             {"jours": number(1, 30), "recherche": text(maximum=120), "salon": text(maximum=100)}),
+        tool("plan_discord", "Organisation du serveur et salons lisibles, par pages de 40. "
+             "Utilise une recherche vide pour tout voir.", {"recherche": text(maximum=80), "page": number(1, 30)}),
+    )
+}
+_RECAP = re.compile(
+    r"\b(?:quoi (?:de )?neuf|quoi de nouveau|rat[eé] quoi|qu est ce que j ai (?:loupe|rate)|"
+    r"que s est il passe|qu est ce qui s est passe|recap(?:itulatif)?|resume|synthese|dernieres nouvelles|"
+    r"nouveautes (?:du|sur le) (?:didi|serveur|discord)|"
+    r"(?:messages|discussions|conversations|salons|canaux|didi|discord|serveur|guilde)\b.*"
+    r"(?:derniers jours|depuis|cette semaine|important|en ce moment)|"
+    r"(?:resume|synthese|bilan|actualites|infos|nouvelles)\b.*"
+    r"(?:messages|discussions|conversations|salons?|canaux|didi|discord|serveur|guilde))\b"
+)
+
+
+def recap_request(question):
+    key = search_key(question)
+    if re.match(r"^(?:corrige|traduis|reformule|reecris)\b", key):
+        return False
+    if re.search(r"\b(?:recap(?:itulatif)?|resume|synthese|bilan)\b.*\b(?:derniers jours|cette semaine|depuis hier)\b", key):
+        return True
+    return bool(_RECAP.search(key) and (
+        re.search(r"\b(?:didi|discord|guilde|serveur|salons?|canaux|ici|messages|discussions|conversations)\b", key)
+        or re.fullmatch(
+            r"(?:(?:bonjour|salut|evo|alors) )*(?:quoi (?:de )?neuf|quoi de nouveau|"
+            r"que s est il passe|qu est ce qui s est passe|j ai rate quoi|qu est ce que j ai rate)"
+            r"(?: (?:en ce moment|depuis hier|hier|aujourd hui|ces (?:\d+ )?derniers jours|cette semaine|stp|svp))*", key)
+    ))
+
+
+def simple_digest(question):
+    key = search_key(question)
+    if re.fullmatch(
+        r"(?:(?:bonjour|salut|evo|alors) )*(?:quoi (?:de )?neuf|quoi de nouveau|j ai rate quoi|"
+        r"que s est il passe|qu est ce qui s est passe)(?: (?:en ce moment|ces derniers jours|"
+        r"sur (?:le |notre )?(?:didi|discord|serveur)|dans la guilde|ici|stp|svp))*", key,
+    ):
+        return {"jours": 3, "recherche": "", "salon": ""}
+    return None
+
+
+def discord_task(question):
+    key = search_key(question)
+    if re.search(r"\b(?:supprime|efface|retire|epingle|desepingle)\b.*\bmessage\b", key):
+        return bool(re.search(r"discord\.com/channels/|\b\d{15,20}\b", question))
+    return bool(re.search(
+        r"\b(?:bannis|bannir|debannis|kick|ban|expulse|isole|timeout|mute|demute|deconnecte|"
+        r"organise|programme|planifie|renomme|deplace|verrouille|deverrouille|"
+        r"(?:ajoute|retire|donne|cree|ouvre|ferme|supprime|modifie|annule|lance|publie|envoie)"
+        r"\b.{0,80}\b(?:salon|canal|categorie|role|activite|sortie|donjon|sondage|vocal|forum|message))\b", key,
+    ))
+
+
+def private_by_default(ctx, question):
+    return recap_request(question) or is_staff(ctx)
+
+
+def operations(ctx, question):
+    if recap_request(question):
+        return [READS["actualites_discord"]]
+    return [*READS.values(), *command_schemas(ctx), *admin_read_schemas(ctx), *admin_schemas(ctx)]
+
+
+def confirmation_choice(content):
+    key = " ".join(content.strip().casefold().rstrip(".!").split())
+    if key in {"confirme", "je confirme", "oui je confirme", "oui, je confirme", "valide", "je valide"}:
+        return True
+    if key in {"annule", "j’annule", "j'annule", "non annule", "non, annule", "abandonne"}:
+        return False
+    return None
+
+
+def check_sources(ctx):
+    if ctx.inspected_staff and not (ctx.ephemeral and is_staff(ctx) and admin_read_valid(ctx)):
+        raise EvoError("Les permissions administratives ont changé. Consultation interrompue.")
+    if ctx.digest_channels and not digest_valid(ctx):
+        raise EvoError("Les droits de lecture ont changé. Synthèse interrompue.")
+
+
+def _inventory(ctx, recherche, page):
+    key = search_key(recherche)
+    channels = [c for c in digest_channels(ctx) if key in search_key(c.name)]
+    selected = channels[(page-1)*40:page*40]
+    ctx.digest_channels.update(channel.id for channel in selected)
+    ctx.digest_report = f"Plan du serveur · page {page} · {len(channels)} salons et fils accessibles correspondant à la recherche"
+    return {
+        "total": len(channels), "page": page, "suite": len(channels) > 40 * page,
+        "salons": [{"nom": clean(c.name, 75), "id": str(c.id), "type": str(getattr(c, "type", "texte"))}
+                   for c in selected],
+    }
+
+
+async def discord_read(ctx, name, arguments):
+    await ctx.ensure_access()
+    if name == "actualites_discord":
+        result = await guild_digest(ctx, **arguments)
+    elif name == "etat_discord":
+        if not ctx.ephemeral or not is_staff(ctx):
+            raise EvoError("Lecture administrative réservée au Staff.")
+        ctx.inspected_staff = True
+        result = await admin_read(ctx, **arguments)
+    else:
+        result = _inventory(ctx, **arguments)
+    check_sources(ctx)
+    return result
+
+
+def digest_answer(ctx, result, rendered):
+    check_sources(ctx)
+    links = [row["source"] for row in reversed(result.get("messages", ()))
+             if row.get("source") in ctx.sources]
+    extra = ""
+    if links and not any(link in rendered for link in links):
+        extra = "\nMessages sources · " + " · ".join(
+            f"[{index}]({link})" for index, link in enumerate(links[:3], start=1)
+        )
+    footer = extra + ("\n\n" + ctx.digest_report if ctx.digest_report else "")
+    return output_text(rendered, ctx.sources, ctx.config.response_chars - utf16_length(footer)) + footer
+
+
+@dataclass(frozen=True)
+class Proposal:
+    steps: tuple[tuple[str, str], ...]
+    preview: str
+
+
+async def prepare_proposal(ctx, calls, offered):
+    if not calls or len(calls) > min(3, ctx.config.max_tools):
+        raise EvoError("Précise au maximum trois actions administratives ou une commande à la fois.")
+    if len(calls) > 1 and not all(call["name"].startswith("admin_") for call in calls):
+        raise EvoError("Demande une commande à la fois. Aucune action effectuée.")
+    steps, previews = [], []
+    for call in calls:
+        name = call["name"]
+        if name not in offered or not name.startswith(("admin_", "commande_")):
+            raise EvoError("Opération indisponible pour ce membre ou dans ce salon.")
+        await ctx.ensure_access()
+        args = parse_arguments(call["arguments"], offered[name]["parameters"])
+        if name.startswith("admin_"):
+            if not ctx.ephemeral or not is_staff(ctx):
+                raise EvoError("Administration réservée au Staff via /evo en privé.")
+            preview, canonical = await prepare_admin(ctx, name, args)
+        else:
+            preview, canonical = await prepare_command(ctx, name, args)
+        step = name, json_text(canonical)
+        if step in steps:
+            raise EvoError("Opération répétée. Aucune action effectuée.")
+        steps.append(step)
+        previews.append(f"{len(steps)}. {preview}")
+    warning = "\nExécution dans cet ordre, arrêt au premier échec sans annuler les étapes réussies." if len(steps) > 1 else ""
+    prompt = ("Réponds à ce message par « confirme » ou « annule »."
+              if ctx.origin_message is not None else "Tu peux aussi me dire « confirme » ou « annule » via /evo dans ce salon.")
+    preview = ("**Evo · Confirmation requise**\n" + "\n".join(previews) + warning
+               + "\nValable deux minutes. Rien n’a encore été exécuté. " + prompt)
+    if utf16_length(preview) > 1850 or clean(preview, 2000) != preview:
+        raise EvoError("Aperçu trop long ou contenant des caractères sensibles. Simplifie ta demande.")
+    ctx.proposal = Proposal(tuple(steps), preview)
+    return preview
+
+
+class Approval(discord.ui.View):
+    def __init__(self, cog, ctx):
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.ctx = ctx
+        self.plan = ctx.proposal
+        self.version = cog._state_version
+        self.key = ctx.guild.id, ctx.member.id
+        self.deadline = time.monotonic() + 120
+        self.message = None
+        self.claimed = False
+        self.direct = ctx.ephemeral and ctx.origin_message is not None
+
+    def discard(self):
+        if self.cog._proposals.get(self.key) is self:
+            self.cog._proposals.pop(self.key)
+        self.stop()
+
+    async def on_timeout(self):
+        self.discard()
+        if self.message is not None and not self.claimed:
+            try:
+                await self.message.edit(content="Proposition expirée. Aucune action effectuée.", view=None,
+                                        allowed_mentions=NO_MENTIONS)
+            except discord.DiscordException as exc:
+                log.debug("evo approval expiry failed type=%s", type(exc).__name__)
+
+    def _valid(self, member_id):
+        return (not self.claimed and not self.is_finished() and self.message is not None
+                and self.cog._proposals.get(self.key) is self and self.key[1] == member_id
+                and self.version == self.cog._state_version and time.monotonic() < self.deadline)
+
+    def _authorized(self, interaction):
+        return (self._valid(interaction.user.id)
+                and interaction.guild_id == (None if self.direct else self.key[0])
+                and interaction.channel_id == (self.message.channel.id if self.direct else self.ctx.channel.id)
+                and getattr(interaction.message, "id", None) == self.message.id)
+
+    def _claim(self):
+        self.claimed = True
+        self.discard()
+
+    async def text_decision(self, message, approve, *, addressed=False):
+        if (not self._valid(message.author.id) or message.author.bot or message.webhook_id
+                or message.id <= self.message.id or getattr(message, "edited_at", None) is not None):
+            return False
+        reply_to = getattr(message.reference, "message_id", None)
+        if message.guild is None:
+            if not self.direct or message.channel.id != self.message.channel.id or reply_to != self.message.id:
+                return False
+        elif (message.guild.id != self.key[0] or message.channel.id != self.ctx.channel.id
+              or (reply_to != self.message.id and (not addressed or reply_to is not None))):
+            return False
+        self._claim()
+        if not approve:
+            await self.message.edit(content="Proposition annulée. Aucune action effectuée.", view=None,
+                                    allowed_mentions=NO_MENTIONS)
+            return True
+        await self.message.edit(content="Demande confirmée. Vérification des droits en cours…", view=None,
+                                allowed_mentions=NO_MENTIONS)
+        source = message if message.guild is not None else self.ctx.origin_message
+        summary = await self.execute(None, source)
+        if self.ctx.ephemeral:
+            await self.message.edit(content=summary, view=None, allowed_mentions=NO_MENTIONS)
+        else:
+            await self.message.edit(content="Traitement terminé. Consulte tes messages privés.", view=None,
+                                    allowed_mentions=NO_MENTIONS)
+            try:
+                await self.ctx.member.send(summary, allowed_mentions=NO_MENTIONS, suppress_embeds=True)
+            except discord.HTTPException:
+                await self.message.edit(content="Compte rendu privé indisponible. Vérifie le résultat avant de réessayer.",
+                                        view=None, allowed_mentions=NO_MENTIONS)
+        return True
+
+    async def slash_decision(self, interaction, approve):
+        if (not self._valid(interaction.user.id) or interaction.guild_id != self.key[0]
+                or interaction.channel_id != self.ctx.channel.id):
+            return False
+        self._claim()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not approve:
+            summary = "Proposition annulée. Aucune action effectuée."
+        else:
+            await interaction.edit_original_response(content="Vérification des droits en cours…",
+                                                     allowed_mentions=NO_MENTIONS)
+            if self.direct:
+                summary = await self.execute(None, self.ctx.origin_message)
+            else:
+                current = copy(interaction)
+                current.message = self.message
+                summary = await self.execute(current)
+        await interaction.edit_original_response(content=summary, allowed_mentions=NO_MENTIONS)
+        try:
+            await self.message.edit(content="Proposition traitée en privé.", view=None, allowed_mentions=NO_MENTIONS)
+        except discord.DiscordException:
+            log.debug("evo closed confirmation message unavailable")
+        return True
+
+    async def decide(self, interaction, approve):
+        if not self._authorized(interaction):
+            await interaction.response.send_message("Cette confirmation ne t’appartient pas ou a expiré.",
+                                                    ephemeral=True, allowed_mentions=NO_MENTIONS)
+            return
+        self._claim()
+        await interaction.response.defer()
+        if not approve:
+            await interaction.edit_original_response(content="Proposition annulée. Aucune action effectuée.",
+                                                     view=None, allowed_mentions=NO_MENTIONS)
+            return
+        await interaction.edit_original_response(content="Demande confirmée. Vérification des droits en cours…",
+                                                 view=None, allowed_mentions=NO_MENTIONS)
+        summary = (await self.execute(None, self.ctx.origin_message) if self.direct
+                   else await self.execute(interaction))
+        if self.direct:
+            await interaction.edit_original_response(content=summary, view=None, allowed_mentions=NO_MENTIONS)
+            return
+        await interaction.followup.send(summary, ephemeral=True, allowed_mentions=NO_MENTIONS,
+                                        suppress_embeds=True, wait=True)
+        await interaction.edit_original_response(content="Traitement terminé. Compte rendu envoyé en privé.",
+                                                 view=None, allowed_mentions=NO_MENTIONS)
+
+    async def execute(self, interaction, confirmation_message=None):
+        receipts = []
+        for index, (name, encoded) in enumerate(self.plan.steps, 1):
+            try:
+                async with asyncio.timeout(90):
+                    await self.ctx.bot.ensure_evo_leadership()
+                    if (self.version != self.cog._state_version or self.cog._closed
+                            or time.monotonic() >= self.deadline):
+                        raise EvoError("La session a expiré. Étape non exécutée.")
+                    guild = self.ctx.bot.get_guild(self.key[0])
+                    channel = guild.get_channel_or_thread(self.ctx.channel.id) if guild else None
+                    member = guild.get_member(self.key[1]) if guild else None
+                    if channel is None or member is None:
+                        raise EvoError("Le salon ou le membre n’est plus accessible.")
+                    fresh = self.cog._context(guild, channel, member)
+                    fresh.ephemeral = self.ctx.ephemeral
+                    fresh.request_text = self.ctx.request_text
+                    fresh.trigger_id = self.ctx.trigger_id
+                    fresh.interaction = interaction
+                    fresh.origin_message = self.ctx.origin_message
+                    fresh.confirmation_message = confirmation_message
+                    await fresh.ensure_access()
+                    if name.startswith("admin_"):
+                        if not fresh.ephemeral or not is_staff(fresh):
+                            raise EvoError("Les permissions du Staff ne sont plus confirmées.")
+                        result = await execute_admin(fresh, name, json.loads(encoded))
+                    else:
+                        result = await execute_command(fresh, name, json.loads(encoded))
+                    detail = result.get("message") or result.get("detail")
+                    if not detail:
+                        raise EvoError("Aucun reçu disponible. Vérifie le résultat avant de recommencer.")
+                    receipts.append(f"{index}. {clean(detail, 450)}")
+                    log.info("evo confirmation guild=%s actor=%s trigger=%s tool=%s step=%s",
+                             self.key[0], self.key[1], fresh.trigger_id, name, index)
+                    if result.get("action_effectuee") is False:
+                        break
+            except EvoError as exc:
+                receipts.append(f"{index}. {clean(exc, 400)}")
+                break
+            except Exception as exc:
+                log.warning("evo action uncertain type=%s trigger=%s tool=%s", type(exc).__name__,
+                            self.ctx.trigger_id, name)
+                receipts.append(f"{index}. Résultat incertain. Vérifie sur Discord avant toute nouvelle demande.")
+                break
+        if len(receipts) < len(self.plan.steps):
+            receipts.append("Étapes suivantes non lancées.")
+        return output_text("\n".join(receipts), set(), 1800)
+
+    @discord.ui.button(label="Confirmer", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.decide(interaction, True)
+
+    @discord.ui.button(label="Annuler", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.decide(interaction, False)

@@ -62,6 +62,9 @@ def is_writing_request(question: str) -> bool:
             # deux-points d'une heure ou d'une URL ne commencent pas un brouillon.
             instruction += " " + request[end + 1:]
     key = _words(instruction)
+    if (re.search(r"\b(?:supprime|efface|retire|epingle|desepingle)\b.*\bmessage\b", key)
+            and re.search(r"discord\.com/channels/|\b\d{15,20}\b", request)):
+        return False
     if _LOOKUP.search(key) or _ALSO_ACT.search(key):
         return False
     transformation = _TRANSFORM.match(key)

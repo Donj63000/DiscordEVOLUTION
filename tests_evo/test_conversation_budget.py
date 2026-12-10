@@ -76,7 +76,7 @@ class ConversationBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.budget.status())["calls"], 2)
 
     async def test_deep_falls_back_to_normal_for_a_small_request_envelope(self):
-        self.config = config(request_nano=9_000_000)
+        self.config = config(request_nano=70_000_000)
         self.budget.config = self.config
         agent = self.make_agent([response([function("guilde", {})]), answer("Réponse économique.")])
         result = await agent.answer(context(self.config), "Approfondis la guilde", 4)

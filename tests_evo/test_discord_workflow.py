@@ -227,9 +227,15 @@ class DiscordWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.agent.answer.await_args.args[1], "Et la suivante ?")
         followup.reply.assert_awaited_once()
 
+    async def test_conversation_by_name_needs_no_slash_or_mention(self):
+        message = self.message(440, content="Evo, quelles activités ?")
+        await self.cog.on_message(message)
+        message.reply.assert_awaited_once()
+        self.assertEqual(self.agent.answer.await_args.args[1], "quelles activités ?")
+
     async def test_ambient_role_bot_webhook_and_direct_messages_do_not_trigger(self):
         messages = [
-            self.message(440, content="Evo, quelles activités ?"),
+            self.message(440, content="Tu as demandé à Evo, quelles activités ?"),
             self.message(441, content="<@&99> quelles activités ?"),
             self.message(442, content="@everyone quelles activités ?"),
             self.message(443, member=self.ctx.guild.me, content="<@99> activités ?"),

@@ -51,30 +51,29 @@ class ReasoningConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "unit-test-placeholder", **env}, clear=True):
             return EvoConfig.from_env(guilds=[Guild()])
 
-    def test_default_high_preserves_money_and_bounds_call_limits(self):
+    def test_sol_xhigh_defaults_preserve_daily_and_monthly_limits(self):
         settings = self.settings()
-        self.assertEqual(settings.reasoning_effort, "high")
+        self.assertEqual(settings.reasoning_effort, "xhigh")
         self.assertEqual([settings.output_limit(role) for role in ("analysis", "writer", "specialist")],
-                         [3000, 3000, 1800])
-        self.assertEqual((settings.max_output, settings.specialist_output), (400, 250))
+                         [4096, 4096, 1800])
+        self.assertEqual((settings.max_output, settings.specialist_output), (900, 250))
         self.assertEqual((settings.monthly_nano, settings.daily_nano, settings.request_nano),
-                         (2_000_000_000, 120_000_000, 15_000_000))
+                         (2_000_000_000, 120_000_000, 120_000_000))
         self.assertEqual((settings.max_calls, settings.deep_max_calls), (3, 3))
 
-    def test_none_keeps_the_previous_small_output_envelopes(self):
-        settings = self.settings(EVO_REASONING_EFFORT="none")
-        self.assertEqual([settings.output_limit(role) for role in ("analysis", "writer", "specialist")],
-                         [400, 400, 250])
+    def test_sol_rejects_disabled_reasoning(self):
+        with self.assertRaises(EvoError):
+            self.settings(EVO_REASONING_EFFORT="none")
 
     def test_low_is_available_without_relaxing_caps(self):
         settings = self.settings(EVO_REASONING_EFFORT="low")
         self.assertEqual(settings.reasoning_effort, "low")
-        self.assertEqual(settings.output_limit("writer"), 3000)
+        self.assertEqual(settings.output_limit("writer"), 4096)
 
     def test_invalid_effort_and_out_of_range_caps_are_rejected(self):
         for name, value in (
-            ("EVO_REASONING_EFFORT", "xhigh"), ("EVO_REASONING_EFFORT", ""),
-            ("EVO_ANALYSIS_MAX_OUTPUT_TOKENS", "4001"),
+            ("EVO_REASONING_EFFORT", "minimal"), ("EVO_REASONING_EFFORT", ""),
+            ("EVO_ANALYSIS_MAX_OUTPUT_TOKENS", "12001"),
             ("EVO_WRITER_MAX_OUTPUT_TOKENS", "400"),
             ("EVO_SPECIALIST_MAX_OUTPUT_TOKENS", "3001"),
             ("EVO_SPECIALIST_MAX_OUTPUT_TOKENS", "499"),
@@ -152,7 +151,7 @@ class ReasoningBudgetTests(unittest.IsolatedAsyncioTestCase):
         for specialist, tools, cap in ((False, catalogue, 3200), (False, [], 2800), (True, [], 1600)):
             payload = self.payload(agent, specialist=specialist, tools=tools)
             self.assertEqual(payload["max_output_tokens"], cap)
-            self.assertEqual(payload["reasoning"], {"effort": "high"})
+            self.assertEqual(payload["reasoning"], {"effort": "xhigh"})
             for key, value in (("max_output_tokens", 400), ("reasoning", {"effort": "none"})):
                 with self.subTest(specialist=specialist, cap=cap, key=key):
                     altered = {**payload, key: value}
@@ -274,10 +273,10 @@ class ReasoningBudgetTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertLessEqual(sum(amount for _, amount in reservations), self.config.request_nano)
         self.assertEqual([row["max_output_tokens"] for row in self.transport.calls], [3000, 1800, 3000])
-        self.assertTrue(all(row["reasoning"] == {"effort": "high"} for row in self.transport.calls))
+        self.assertTrue(all(row["reasoning"] == {"effort": "xhigh"} for row in self.transport.calls))
 
     async def test_large_specialist_input_is_skipped_before_generation_preserving_writer(self):
-        self.config = config(request_nano=11_000_000)
+        self.config = config(request_nano=85_000_000)
         self.budget.config = self.config
         agent = self.agent([response([function("guilde", {})]), answer("Réponse finale.")])
         count = self.transport.count
@@ -315,15 +314,15 @@ class ReasoningBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["calls"], 3)
         self.assertEqual(status["pending_nano"], 0)
 
-    async def test_none_remains_functional_for_both_normal_and_specialist_paths(self):
-        self.config = config(reasoning_effort="none")
+    async def test_low_remains_functional_for_both_normal_and_specialist_paths(self):
+        self.config = config(reasoning_effort="low")
         self.budget.config = self.config
         agent = self.agent([
             response([function("guilde", {})]), answer("Note courte."), answer("Réponse finale."),
         ])
         await agent.answer(context(self.config), "Approfondis la guilde", 10)
-        self.assertEqual([row["max_output_tokens"] for row in self.transport.calls], [400, 250, 400])
-        self.assertTrue(all(row["reasoning"] == {"effort": "none"} for row in self.transport.calls))
+        self.assertEqual([row["max_output_tokens"] for row in self.transport.calls], [3000, 1800, 3000])
+        self.assertTrue(all(row["reasoning"] == {"effort": "low"} for row in self.transport.calls))
 
 
 if __name__ == "__main__":

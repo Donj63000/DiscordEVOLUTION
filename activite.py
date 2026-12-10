@@ -668,7 +668,9 @@ class ActiviteCog(commands.Cog):
         creation_key = supplied.get("_creation_key") or (
             f"message:{ctx.guild.id}:{ctx.message.id}" if getattr(ctx, "message", None) else uuid.uuid4().hex
         )
-        record, _created = await self.create_activity(ctx, values, creation_key=creation_key)
+        record, _created = await self.create_activity(
+            ctx, values, creation_key=creation_key, before_mutation=supplied.get("_before_activity_write"),
+        )
         key = record["id"]
         ctx.activity_committed = True
         record = self.activities_data["events"][key]
@@ -812,7 +814,11 @@ class ActiviteCog(commands.Cog):
             )
 
     async def _change_membership(self, ctx, args, action):
-        result = await self.change_membership(ctx, args, action)
+        options = getattr(ctx, "slash_values", {})
+        result = await self.change_membership(
+            ctx, args, action, before_mutation=options.get("_before_activity_write"),
+            request_key=options.get("_membership_key"),
+        )
         ctx.activity_committed = True
         current = self.activities_data["events"][result["id"]]
         link = self._card_link(current)
@@ -836,6 +842,9 @@ class ActiviteCog(commands.Cog):
 
     async def command_annuler(self, ctx, args):
         async with self._mutation_lock:
+            guard = getattr(ctx, "slash_values", {}).get("_before_activity_write")
+            if guard is not None:
+                await guard()
             record = self._record(ctx, args)
             if not self.can_modify(ctx, record):
                 raise ActivityError("Seuls l'organisateur et le Staff peuvent annuler cette sortie.")
@@ -879,6 +888,9 @@ class ActiviteCog(commands.Cog):
             values.update(date=starts.strftime("%d/%m/%Y %H:%M"), description=description)
         draft = validate_draft(values, now=self.now())
         async with self._mutation_lock:
+            guard = supplied.get("_before_activity_write")
+            if guard is not None:
+                await guard()
             record = self._record(ctx, parts[0])
             if not self.can_modify(ctx, record):
                 raise ActivityError("Tu n'es plus autorisé à modifier cette sortie.")

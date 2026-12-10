@@ -11,7 +11,9 @@ from utils.evo_safety import ToolContext
 
 
 def config(**changes):
-    return replace(EvoConfig(1, frozenset({10}), "unit-test-placeholder"), **changes)
+    fixture = EvoConfig(1, frozenset({10}), "unit-test-placeholder", max_input=7500,
+                        max_output=400, analysis_tokens=3000, writer_tokens=3000, daily_nano=500_000_000)
+    return replace(fixture, **changes)
 
 
 def entry(identifier="1", name="Coiffe Test", category="Chapeau", level=100, kind="item"):
@@ -89,7 +91,7 @@ def context(settings=None, *, cogs=None, member_id=2):
     return ToolContext(bot, guild, guild.get_channel(10), guild.get_member(member_id), settings)
 
 
-def response(outputs, *, usage=None, model="gpt-5.6-luna"):
+def response(outputs, *, usage=None, model="gpt-6.2-sol"):
     return {
         "id": "resp_unit", "status": "completed", "model": model, "output": outputs,
         "usage": {"input_tokens": 800, "output_tokens": 60} if usage is None else usage,

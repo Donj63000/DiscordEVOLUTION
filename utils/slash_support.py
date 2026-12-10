@@ -31,7 +31,7 @@ PRIVATE_WORKFLOWS = {
 
 async def delete_invocation_message(ctx, **kwargs):
     """Je supprime uniquement le message réel d'une commande envoyée avec le préfixe."""
-    if getattr(ctx, "interaction", None) is not None:
+    if getattr(ctx, "interaction", None) is not None or isinstance(ctx, TextConfirmationContext):
         log.debug("Slash: skip_synthetic_message_delete command=%s", ctx.command)
         return
     await ctx.message.delete(**kwargs)
@@ -99,13 +99,14 @@ class SlashContext(commands.Context):
         self.slash_error_handled = False
         self.slash_values: dict[str, object] = {}
         self._public_deferred = False
+        self.followup_only = False
 
     async def send(self, content=None, **kwargs):
         """Explicitly finish a deferred original; never rely on the deprecated followup shortcut."""
         requested_private = kwargs.pop("ephemeral", False)
         private = self.private_response or self.command_failed or requested_private
         deferred = (
-            self.response_count == 0
+            not self.followup_only and self.response_count == 0
             and getattr(self.interaction.response, "type", None)
             is discord.InteractionResponseType.deferred_channel_message
         )
@@ -307,6 +308,7 @@ class ComponentContext(SlashContext):
 async def invoke_from_component(
     bot: commands.Bot, interaction: discord.Interaction, target: str, arguments: str,
     *, values: dict[str, object] | None = None, defer_response: bool = True,
+    include_actor_mention: bool = True, followup_only: bool = False,
 ) -> SlashContext | None:
     """Exécute la commande avec les droits du membre qui clique, jamais ceux du bot."""
     reason = unavailable_reason(target)
@@ -323,20 +325,64 @@ async def invoke_from_component(
         return None
     if defer_response and not interaction.response.is_done():
         await interaction.response.defer()
-    message = copy.copy(interaction.message)
-    message.author = interaction.user
-    message.content = f"/{target} {arguments}"
-    message.mentions = [interaction.user, *[
-        value for value in (values or {}).values()
-        if isinstance(value, discord.Member) and value.id != interaction.user.id
-    ]]
-    ctx = ComponentContext(
+    return await _invoke_confirmed(
+        bot, command, interaction.message, interaction.user, arguments, values,
+        interaction=interaction, include_actor_mention=include_actor_mention, followup_only=followup_only,
+    )
+
+
+class TextConfirmationContext(SlashContext):
+    delivery_failed = False
+
+    async def send(self, content=None, **kwargs):
+        self.response_count += 1
+        if self.delivery_failed:
+            return None
+        for key in ("ephemeral", "reference", "mention_author"):
+            kwargs.pop(key, None)
+        kwargs["allowed_mentions"] = discord.AllowedMentions.none()
+        try:
+            async with asyncio.timeout(10):
+                return await self.author.send(content, **kwargs)
+        except (discord.HTTPException, TimeoutError) as exc:
+            self.delivery_failed = True
+            log.warning("Private command receipt failed command=%s type=%s", self.command, type(exc).__name__)
+            return None
+
+
+async def invoke_from_confirmation_message(
+    bot: commands.Bot, source: discord.Message, target: str, arguments: str,
+    *, values: dict[str, object] | None = None,
+) -> TextConfirmationContext | None:
+    command = bot.get_command(target)
+    if (command is None or unavailable_reason(target) or source.guild is None
+            or source.webhook_id is not None or source.author.bot):
+        return None
+    actor = source.guild.get_member(source.author.id)
+    if actor is None or actor.bot:
+        return None
+    return await _invoke_confirmed(bot, command, source, actor, arguments, values)
+
+
+async def _invoke_confirmed(bot, command, source, actor, arguments, values, *, interaction=None,
+                            include_actor_mention=False, followup_only=False):
+    message = copy.copy(source)
+    message.author = actor
+    message.content = f"/{command.qualified_name} {arguments}"
+    if interaction is None:
+        message.reference = None
+    members = {actor.id: actor} if include_actor_mention else {}
+    members.update({value.id: value for value in (values or {}).values() if isinstance(value, discord.Member)})
+    message.mentions = list(members.values())
+    context_type = ComponentContext if interaction is not None else TextConfirmationContext
+    ctx = context_type(
         bot=bot, message=message, view=StringView(arguments),
         interaction=interaction, prefix="/", command=command,
         invoked_with=command.name, invoked_parents=[p.name for p in reversed(command.parents)],
     )
     ctx.private_response = True
+    ctx.followup_only = followup_only
     ctx.slash_values = dict(values or {})
-    log.debug("Slash component: invoke target=%s guild_id=%s user_id=%s",
-              target, interaction.guild_id, interaction.user.id)
+    log.debug("Confirmed command target=%s guild_id=%s user_id=%s",
+              command.qualified_name, getattr(ctx.guild, "id", None), actor.id)
     return await _invoke_checked_context(bot, command, ctx)

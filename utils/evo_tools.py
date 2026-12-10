@@ -1013,7 +1013,7 @@ class EvoTools:
             "capacites_evo": (
                 "Consultations, liste des métiers et recherche d'artisans si l'annuaire est autorisé ; "
                 "si activées, actions demandées sur tes propres métiers, inscriptions "
-                "et simulation /exo explicitement partagée dans ce salon. Pas de modération ni action sur autrui."
+                "et simulation /exo partagée. Synthèses, commandes et sorties selon tes droits. Administration réservée au Staff via /evo privé."
             ),
             "web": "Deux pages publiques ciblées au maximum, Moon-Bot et sources officielles Dofus Rétro. Recherche Internet sourcée disponible seulement si EVO_WEB_SEARCH_ENABLED=1 et budget autorisé.",
         }

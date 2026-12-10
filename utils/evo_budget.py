@@ -9,11 +9,12 @@ import logging
 import re
 import uuid
 
-from utils.evo_config import EvoConfig, EvoError
+from utils.evo_config import EvoConfig, EvoError, MODEL
 
 log = logging.getLogger(__name__)
-INPUT_NANO_PER_TOKEN = 250
-OUTPUT_NANO_PER_TOKEN = 1200
+INPUT_NANO_PER_TOKEN = 2500
+OUTPUT_NANO_PER_TOKEN = 10000
+LEGACY_MODEL = "gpt-5.6-luna"
 # OpenAI web_search: $10 / 1,000 calls, verified 2026-09-15.
 # quote() applies the same existing 15% safety margin to tokens and tool fees.
 WEB_SEARCH_NANO_PER_CALL = 10_000_000
@@ -25,13 +26,18 @@ class BudgetLimitError(EvoError):
     """L'enveloppe ou le quota ne permet pas une nouvelle réservation."""
 
 
-def quote(input_tokens: int, output_tokens: int, web_calls: int = 0) -> int:
+def quote(input_tokens: int, output_tokens: int, web_calls: int = 0, *, model: str = MODEL) -> int:
     if any(type(n) is not int or not 0 <= n <= 100000 for n in (input_tokens, output_tokens)):
         raise EvoError("Comptage de tokens invalide : appel bloqué.")
     if type(web_calls) is not int or not 0 <= web_calls <= 20:
         raise EvoError("Comptage de recherches Web invalide.")
-    base = (input_tokens * INPUT_NANO_PER_TOKEN + output_tokens * OUTPUT_NANO_PER_TOKEN
-            + web_calls * WEB_SEARCH_NANO_PER_CALL)
+    if model == MODEL:
+        prompt_rate, output_rate = INPUT_NANO_PER_TOKEN, OUTPUT_NANO_PER_TOKEN
+    elif model == LEGACY_MODEL:
+        prompt_rate, output_rate = 250, 1200
+    else:
+        raise EvoError("Tarif Evo inconnu.")
+    base = input_tokens * prompt_rate + output_tokens * output_rate + web_calls * WEB_SEARCH_NANO_PER_CALL
     return (base * 115 + 99) // 100
 
 
@@ -75,7 +81,9 @@ def validate_snapshot(payload, guild_id: int) -> dict:
                          "maximum", "charged", "input_tokens", "output_tokens", "created_at"}
         for identifier, record in records.items():
             if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier)
-                    or not isinstance(record, dict) or set(record) not in (record_fields, record_fields | {"web_calls"})):
+                    or not isinstance(record, dict) or not record_fields <= set(record)
+                    or set(record) - record_fields - {"model", "web_calls"}
+                    or record.get("model", MODEL) != MODEL):
                 raise ValueError("reservation")
             request_key = record["request_key"]
             if (not isinstance(request_key, str) or not 1 <= len(request_key) <= 200
@@ -100,7 +108,8 @@ def validate_snapshot(payload, guild_id: int) -> dict:
                 amount = record["maximum"]
             else:
                 if (not _nonnegative(charged)
-                        or charged != quote(record["input_tokens"], record["output_tokens"], web_calls)):
+                        or charged != quote(record["input_tokens"], record["output_tokens"], web_calls,
+                                            model=record.get("model", LEGACY_MODEL))):
                     raise ValueError("charged usage")
                 amount = charged
             for bucket in (month, day, user):
@@ -169,7 +178,7 @@ class Budget:
                     continue
                 raise EvoError("Des réservations ont disparu de #console : appels IA bloqués.")
             immutable = set(record) - {"charged", "input_tokens", "output_tokens"}
-            if (any(record[key] != current[key] for key in immutable)
+            if (record.get("model") != current.get("model") or any(record[key] != current.get(key) for key in immutable)
                     or record["charged"] is not None and record != current):
                 raise EvoError("Une réservation confirmée a changé dans #console : appels IA bloqués.")
         for name, counter in previous["buckets"].items():
@@ -239,7 +248,7 @@ class Budget:
             record = candidate["reservations"].get(identifier)
             if record is None:
                 raise EvoError("La réservation d'une anomalie fournisseur a disparu : IA bloquée.")
-            actual = quote(*usage)
+            actual = quote(*usage, model=record.get("model", LEGACY_MODEL))
             if record["charged"] is not None:
                 if (record["input_tokens"], record["output_tokens"], record.get("web_calls", 0)) != (
                     usage[0], usage[1], usage[2] if len(usage) > 2 else 0,
@@ -337,7 +346,7 @@ class Budget:
                 bucket["calls"] += 1
             identifier = uuid.uuid4().hex
             candidate["reservations"][identifier] = {
-                "request_key": request_key, "month_bucket": month, "day_bucket": day,
+                "model": MODEL, "request_key": request_key, "month_bucket": month, "day_bucket": day,
                 "user_bucket": user, "maximum": maximum, "charged": None,
                 "input_tokens": None, "output_tokens": None, "created_at": now.isoformat(),
             }
@@ -388,7 +397,6 @@ class Budget:
         async with self._lock:
             self._unsubmitted.discard(identifier)
             self._release_attempts.pop(identifier, None)
-            actual = quote(input_tokens, output_tokens, web_calls)
             await self._ensure_ready()
             state = self._state
             record = state["reservations"].get(identifier)
@@ -396,6 +404,7 @@ class Budget:
                 raise EvoError("Réservation introuvable : génération suivante bloquée.")
             if record["charged"] is not None:
                 return
+            actual = quote(input_tokens, output_tokens, web_calls, model=record.get("model", LEGACY_MODEL))
             candidate = copy.deepcopy(state)
             delta = actual - record["maximum"]
             for name in (record["month_bucket"], record["day_bucket"], record["user_bucket"]):

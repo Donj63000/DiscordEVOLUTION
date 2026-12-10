@@ -19,7 +19,7 @@ class ConfigTests(unittest.TestCase):
             settings = EvoConfig.from_env(guilds=[self.guild])
         self.assertEqual(settings.guild_id, self.guild.id)
         self.assertEqual(settings.channel_ids, frozenset())
-        self.assertEqual(settings.model, "gpt-5.6-luna")
+        self.assertEqual(settings.model, "gpt-6.2-sol")
 
     def test_multiple_guilds_require_an_explicit_choice(self):
         guilds = [self.guild, Guild(9)]

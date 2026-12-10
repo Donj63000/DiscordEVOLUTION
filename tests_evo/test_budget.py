@@ -16,7 +16,7 @@ from utils.evo_config import EvoConfig, EvoError
 
 class ConfigurationTests(unittest.TestCase):
     def test_default_model_and_budget(self):
-        self.assertEqual(config().model, "gpt-5.6-luna")
+        self.assertEqual(config().model, "gpt-6.2-sol")
         self.assertEqual(config().monthly_nano, 2_000_000_000)
 
     def test_render_needs_no_database(self):
@@ -44,7 +44,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn("MY_PRIVATE_KEY", repr(c))
 
     def test_quote_validation_and_rounding(self):
-        self.assertEqual(quote(1000, 100), 425500)
+        self.assertEqual(quote(1000, 100), 4025000)
         for value in (None, True, -1, 100001, float("inf")):
             with self.subTest(value=value), self.assertRaises(EvoError):
                 quote(value, 0)

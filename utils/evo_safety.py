@@ -149,6 +149,20 @@ class ToolContext:
     web_sources: set[str] = field(default_factory=set)
     text_links: set[str] = field(default_factory=set)
     job_directory: object | None = None
+    ephemeral: bool = False
+    digest_channels: set[int] = field(default_factory=set)
+    digest_report: str = ""
+    proposal: object | None = None
+    interaction: object | None = None
+    confirmation_message: object | None = None
+    origin_message: object | None = None
+    inspected_staff: bool = False
+    inspected_channels: set[int] = field(default_factory=set)
+
+    @property
+    def session_key(self):
+        base = (self.guild.id, self.channel.id, self.member.id)
+        return (*base, "private") if self.ephemeral else base
 
     def check(self) -> None:
         if self.guild is None or self.guild.id != self.config.guild_id:
@@ -188,7 +202,7 @@ class ToolContext:
             return
 
         async def verify(subject):
-            if self.channel.permissions_for(subject).manage_threads:
+            if self.channel.id not in self.digest_channels and self.channel.permissions_for(subject).manage_threads:
                 return
             try:
                 async with asyncio.timeout(5):

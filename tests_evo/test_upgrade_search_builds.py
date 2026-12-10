@@ -62,7 +62,7 @@ def test_search_tool_strict_limits_and_no_fake_numeric_token_cap():
 
 @pytest.mark.asyncio
 async def test_web_fee_is_durable_and_old_ledger_remains_valid():
-    settings = config(request_nano=40_000_000)
+    settings = config(request_nano=200_000_000)
     budget = await create_budget(settings)
     try:
         maximum = quote(17000, 3000, 1)
@@ -83,7 +83,7 @@ async def test_web_fee_is_durable_and_old_ledger_remains_valid():
 
 @pytest.mark.asyncio
 async def test_real_agent_web_round_trip_and_no_discord_history_in_search():
-    settings = config(web_search_enabled=True, request_nano=40_000_000, max_calls=3)
+    settings = config(web_search_enabled=True, request_nano=200_000_000, max_calls=3)
     budget = await create_budget(settings)
     transport = Transport([
         response([function("rechercher_web", {"requete": "Dofus Retro nouveautés",
@@ -207,7 +207,7 @@ async def test_plural_artisan_query_is_exact_and_reports_unverified_members():
 
 @pytest.mark.asyncio
 async def test_two_successive_read_rounds_keep_one_writer_reservation():
-    settings = config(max_calls=5, max_tools=8, request_nano=40_000_000)
+    settings = config(max_calls=5, max_tools=8, request_nano=200_000_000)
     budget = await create_budget(settings)
     tools = EvoTools()
     tools.do_monstre = AsyncMock(side_effect=[

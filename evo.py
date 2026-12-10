@@ -1,4 +1,3 @@
-"""Entrée Discord native, exclusivement conversationnelle et explicitement activée."""
 from __future__ import annotations
 
 import asyncio
@@ -17,6 +16,8 @@ from utils.evo_budget import Budget
 from utils.evo_budget_store import ConsoleBudgetStore
 from utils.evo_config import EvoConfig, EvoError, NANO
 from utils.evo_messages import split_messages
+from utils.evo_admin import is_staff
+from utils.evo_operations import Approval, check_sources, confirmation_choice, private_by_default
 from utils.evo_safety import ToolContext, clean, output_text
 from utils.evo_exo import share_session, revoke_session, clear_member_shares, clear_shares
 
@@ -46,6 +47,7 @@ class EvoCog(commands.Cog):
         self._state_version = 0
         self._seen_triggers = OrderedDict()
         self._last_messages = OrderedDict()
+        self._proposals = {}
 
     async def cog_load(self):
         self._cleanup_task = asyncio.create_task(self._cleanup(), name="evo-memory-expiry")
@@ -236,7 +238,10 @@ class EvoCog(commands.Cog):
         try:
             if not await self._admit_request(ctx, question, send, deepen):
                 return
-            async with asyncio.timeout(110):
+            previous = self._proposals.get(user_key)
+            if previous is not None:
+                previous.discard()
+            async with asyncio.timeout(420):
                 await ctx.ensure_access()
                 answer = self._local_answer(question, prompt_if_empty)
                 if answer is not None:
@@ -249,6 +254,18 @@ class EvoCog(commands.Cog):
                 await ctx.ensure_access()
                 if ctx.before_publish:
                     ctx.before_publish()
+                check_sources(ctx)
+                if ctx.proposal is not None:
+                    if len(self._proposals) >= 32:
+                        raise EvoError("Trop de demandes attendent une confirmation. Réessaie dans deux minutes.")
+                    view = Approval(self, ctx)
+                    self._proposals[user_key] = view
+                    try:
+                        view.message = await send(ctx.proposal.preview, view=view)
+                    except BaseException:
+                        view.discard()
+                        raise
+                    return
                 reply_parts = ()
                 for part in split_messages(output_text(
                     answer, ctx.sources | ctx.text_links, ctx.config.response_chars,
@@ -257,8 +274,10 @@ class EvoCog(commands.Cog):
                     await ctx.ensure_access()
                     if ctx.before_publish:
                         ctx.before_publish()
+                    check_sources(ctx)
                     message = await send(part)
-                    reply_parts = self._remember_reply(ctx, message, previous_parts=reply_parts)
+                    if not ctx.ephemeral and not ctx.digest_report:
+                        reply_parts = self._remember_reply(ctx, message, previous_parts=reply_parts)
         except EvoError as exc:
             if ctx.action_receipt and ctx.action_receipt.get("action_effectuee"):
                 await send("Ton action a été enregistrée. Son détail n'est plus partagé ici ; ne relance pas l'action.")
@@ -283,11 +302,13 @@ class EvoCog(commands.Cog):
                 self._active_questions.pop(user_key, None)
                 self._slot_changed.set()
 
-    @app_commands.command(name="evo", description="Discute avec Evo : Dofus Rétro, drops, équipements et guilde.")
+    @app_commands.command(name="evo", description="Pose une question, résume le serveur ou confie une action à Evo.")
     @app_commands.describe(question="Ta question dans ce salon, en langage naturel.",
-                           approfondir="Autorise un spécialiste supplémentaire dans le même budget.")
+                           approfondir="Autorise un spécialiste supplémentaire dans le même budget.",
+                           prive="Visible uniquement par toi. Automatique pour le Staff et les synthèses du serveur.")
     @app_commands.guild_only()
-    async def evo(self, interaction: discord.Interaction, question: str, approfondir: bool = False):
+    async def evo(self, interaction: discord.Interaction, question: str, approfondir: bool = False,
+                  prive: bool | None = None):
         try:
             ctx = self._context(interaction.guild, interaction.channel, interaction.user)
         except EvoError as exc:
@@ -295,28 +316,55 @@ class EvoCog(commands.Cog):
                 output_text(str(exc), set()), allowed_mentions=NO_MENTIONS,
             )
             return
-        await interaction.response.defer(thinking=True)
+        decision = confirmation_choice(question)
+        if decision is not None:
+            pending = self._proposals.get((ctx.guild.id, ctx.member.id))
+            if not pending or not await pending.slash_decision(interaction, decision):
+                await interaction.response.send_message("Aucune proposition active dans ce salon.",
+                                                        ephemeral=True, allowed_mentions=NO_MENTIONS)
+            return
+        ctx.ephemeral = private_by_default(ctx, question) if prive is None else prive
+        if ctx.ephemeral:
+            await interaction.response.defer(thinking=True, ephemeral=True)
+        else:
+            await interaction.response.defer(thinking=True)
 
         sent = False
-        async def send(content):
+        async def send(content, *, view=None):
             nonlocal sent
+            options = {"view": view} if view is not None else {}
             if not sent:
-                result = await interaction.edit_original_response(content=content, allowed_mentions=NO_MENTIONS)
+                result = await interaction.edit_original_response(content=content, allowed_mentions=NO_MENTIONS, **options)
                 sent = True
                 return result
             return await interaction.followup.send(content=content, allowed_mentions=NO_MENTIONS,
-                                                   suppress_embeds=True, wait=True)
+                                                   suppress_embeds=True, ephemeral=ctx.ephemeral, wait=True, **options)
 
         await self._run(ctx, question, interaction.id, send, deepen=approfondir)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         if (self._closed or not enabled_flag("EVO_ENABLED")
-                or message.guild is None or message.author.bot or message.webhook_id
-                or not message.content or self.bot.user is None):
+                or message.author.bot or message.webhook_id or not message.content or self.bot.user is None):
+            return
+        if message.guild is None:
+            choice = confirmation_choice(message.content)
+            if choice is not None and message.reference:
+                for proposal in tuple(self._proposals.values()):
+                    if await proposal.text_decision(message, choice):
+                        break
             return
         mention = re.compile(rf"<@!?{self.bot.user.id}>")
         mentioned = mention.search(message.content) is not None
+        address = re.compile(r"^\s*[ée]vo(?:\s*[,!:?]\s*|\s+|$)", re.I)
+        named = address.match(message.content) is not None
+        question = address.sub("", mention.sub("", message.content).strip(), count=1).strip()
+        pending = self._proposals.get((message.guild.id, message.author.id))
+        decision = confirmation_choice(question)
+        dedicated = self.config is not None and message.channel.id in self.config.chat_channels
+        if pending and decision is not None and (mentioned or named or dedicated or message.reference):
+            if await pending.text_decision(message, decision, addressed=mentioned or named or dedicated):
+                return
         self._purge_references()
         key = (message.guild.id, message.channel.id, message.author.id)
         previous = self._last_messages.get(key)
@@ -324,22 +372,43 @@ class EvoCog(commands.Cog):
             previous is not None and message.reference is not None
             and message.reference.message_id in previous[0]
         )
-        if not mentioned and not replied:
-            return
         try:
+            config = self._configuration()
+            dedicated = message.channel.id in config.chat_channels
+            if not (mentioned or named or replied or dedicated):
+                return
+            if dedicated and not (mentioned or named or replied) and message.content.startswith(("!", "/")):
+                return
             ctx = self._context(message.guild, message.channel, message.author)
         except EvoError:
             return
+        if decision is not None:
+            if mentioned or named or replied:
+                await message.reply("Aucune proposition à confirmer ici.", mention_author=False,
+                                    allowed_mentions=NO_MENTIONS)
+            return
+        ctx.origin_message = message
+        ctx.ephemeral = is_staff(ctx)
         log.debug("evo message trigger_id=%s mentioned=%s replied=%s",
                   message.id, mentioned, replied)
 
-        async def send(content):
+        async def send(content, *, view=None):
+            options = {"view": view} if view is not None else {}
+            if ctx.ephemeral:
+                try:
+                    return await ctx.member.send(content, allowed_mentions=NO_MENTIONS,
+                                                 suppress_embeds=True, **options)
+                except discord.Forbidden:
+                    raise EvoError("Active tes messages privés pour cette réponse ou utilise /evo.") from None
             return await message.reply(content, mention_author=False, allowed_mentions=NO_MENTIONS,
-                                       suppress_embeds=True)
+                                       suppress_embeds=True, **options)
 
         async with message.channel.typing():
-            question = mention.sub("", message.content).strip() if mentioned else message.content
-            await self._run(ctx, question, message.id, send, prompt_if_empty=mentioned)
+            try:
+                await self._run(ctx, question, message.id, send, prompt_if_empty=mentioned or named)
+            except EvoError:
+                await message.reply("Je n’ai pas pu t’envoyer de message privé. Utilise /evo dans ce salon.",
+                                    mention_author=False, allowed_mentions=NO_MENTIONS)
 
     @app_commands.command(name="evo-exo", description="Partage ou révoque l'état courant de ton atelier dans ce salon.")
     @app_commands.describe(partager="Autorise Evo à utiliser l'état courant de ton atelier dans ce salon.")
@@ -375,6 +444,9 @@ class EvoCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         user_key = (interaction.guild.id, interaction.user.id)
+        proposal = self._proposals.get(user_key)
+        if proposal:
+            proposal.discard()
         waiting = self._waiting.get(user_key, (None,))[0]
         tasks = {waiting, self._active.get(user_key)} - {None, asyncio.current_task()}
         for task in tasks:
@@ -427,7 +499,8 @@ class EvoCog(commands.Cog):
             web_normal = config.web_search_unavailable_reason()
             web_deep = config.web_search_unavailable_reason(call_limit=config.deep_max_calls)
             content = (
-                f"Evo · {config.model}\n"
+                f"Evo · {config.model} · raisonnement {config.reasoning_effort}\n"
+                f"Plafond par demande · {config.request_nano/NANO:.4f} USD\n"
                 f"Mois UTC {data['month']} : {data['used_nano']/NANO:.4f} / "
                 f"{config.monthly_nano/NANO:.2f} USD réservés/comptés\n"
                 f"Jour UTC : {data['day_nano']/NANO:.4f} / {config.daily_nano/NANO:.2f} USD\n"
@@ -461,6 +534,8 @@ class EvoCog(commands.Cog):
         if budget:
             budget.invalidate()
         self._last_messages.clear()
+        for proposal in tuple(self._proposals.values()):
+            proposal.discard()
         clear_shares(self.bot)
         current = asyncio.current_task()
         tasks = list((set(self._active.values()) | {item[0] for item in self._waiting.values()}) - {current})
