@@ -75,6 +75,12 @@ def modules(monkeypatch):
     build_tool_names = load_original(
         monkeypatch, "_exo_review_build_tools", "utils/build/ai_tools.py", {"NAMES"},
     ).NAMES
+    native = load_original(
+        monkeypatch, "_exo_review_discord_reading", "utils/evo_discord_reading.py",
+        {"_text", "_schema", "_PAGE", "NATIVE_READS", "native_question"},
+        {"re": re, "search_key": search_key, "is_writing_request": is_writing_request,
+         "is_general_question": is_general_question},
+    )
     monkeypatch.delenv("BUILD_ENABLED", raising=False)
     monkeypatch.delenv("BUILD_AI_ENABLED", raising=False)
     tools = load_original(
@@ -84,6 +90,7 @@ def modules(monkeypatch):
         {"STAT_NAMES": stat_names, "search_key": search_key, "re": re,
          "build_flag": build_flag, "BUILD_TOOL_NAMES": build_tool_names,
          "is_writing_request": is_writing_request, "is_general_question": is_general_question,
+         "native_question": native.native_question, "NATIVE_READS": native.NATIVE_READS,
          "requested_rune": requested_rune, "log": logging.getLogger(__name__)},
     )
     bridge = load_original(monkeypatch, "_exo_review_bridge", "utils/evo_exo.py", env={
@@ -97,6 +104,7 @@ def modules(monkeypatch):
         monkeypatch, "_exo_review_agent", "utils/evo_agent.py", {"EvoAgent"},
         {"asyncio": asyncio, "json": json, "inspect": inspect, "EvoError": error,
          "MUTATING_TOOLS": tools.MUTATING_TOOLS, "bounded_json": safety.bounded_json,
+         "NATIVE_READS": native.NATIVE_READS,
          "json_text": safety.json_text, "log": logging.getLogger(__name__)},
         method="tools_round",
     )

@@ -35,6 +35,7 @@ from utils.exo_engine import STATS
 from utils.build.ai_tools import definitions as build_tool_definitions, NAMES as BUILD_TOOL_NAMES
 from utils.build.config import flag as build_flag
 from utils.command_policy import build_available
+from utils.evo_discord_reading import NATIVE_READS, encode_native, native_question, read_native
 from utils.xixou_api import monster_drop_sources, monster_record
 
 log = logging.getLogger(__name__)
@@ -102,7 +103,8 @@ TOOLS = [
     tool("guilde", "Nombre actuel de membres Discord, présentation du serveur et salons publics.", {}, "guild"),
     tool("connaissances_guilde", "Recherche les faits publics validés par le Staff : règles, histoire, habitudes.",
          {"question": text(maximum=180)}, "guild"),
-    tool("membre", "Identifie un membre et son profil Dofus déclaré, jamais une biographie inventée.",
+    tool("membre", "Identifie un membre, ses données Discord et son profil Dofus déclaré. "
+         "Pour les rôles et leur pagination utilise membre_discord.",
          {"nom": text()}, "guild"),
     tool("artisans", "Métiers déclarés via /job, niveau minimal inclusif. "
          "artisans contient les membres identifiés ; declarations_a_verifier contient les noms déclarés "
@@ -148,6 +150,7 @@ TOOLS = [
          {"question": text(maximum=250)}, "both"),
 ]
 TOOLS.extend(build_tool_definitions(tool, text, number, choice, array))
+TOOLS.extend({"domain": "guild", "schema": schema} for schema in NATIVE_READS.values())
 BY_NAME = {spec["schema"]["name"]: spec for spec in TOOLS}
 MUTATING_TOOLS = frozenset({
     "poser_rune", "inscrire_activite", "desinscrire_activite", "definir_mon_metier", "supprimer_mon_metier",
@@ -192,6 +195,8 @@ def schemas_for(question: str, *, current_request: str | None = None) -> list[di
     for pattern, names in topics:
         if re.search(r"\b(?:" + pattern + r")\b", key):
             selected.update(names)
+    if native_question(request):
+        selected.update(NATIVE_READS)
     if selected.intersection({"sources_drop", "monstre", "fiche_objet", "guide_fm"}) or re.search(
         r"\b(?:site|sites|web|source|sources|officiel|officielles|actualite|actualites|mise a jour)\b", key,
     ):
@@ -213,6 +218,8 @@ def requires_evidence(question):
     if is_writing_request(question):
         return False
     if requested_rune(question) is not None:
+        return True
+    if native_question(question):
         return True
     key = search_key(question)
     return bool(re.search(
@@ -443,6 +450,8 @@ class EvoTools:
                 if name in BUILD_TOOL_NAMES:
                     from utils.build.ai_tools import dispatch as dispatch_build
                     value = await dispatch_build(name, ctx, **params)
+                elif name in NATIVE_READS:
+                    value = await read_native(ctx, name, params)
                 else:
                     value = await getattr(self, "do_" + name)(ctx, **params)
             if name not in {"consulter_site", "rechercher_web"}:
@@ -460,6 +469,8 @@ class EvoTools:
 
     def encode_result(self, name, value):
         """Je préserve chaque ligne de la page avant de réduire les détails annexes."""
+        if name in NATIVE_READS or name == "membre":
+            return encode_native(value)
         if name == "sources_drop" and isinstance(value.get("variantes"), list):
             return self.encode_family(value)
         if name in {"artisans", "liste_metiers"}:
@@ -833,6 +844,12 @@ class EvoTools:
             return {"a_preciser": [m.display_name for m in members], "message": "Précise le membre ou sa mention."}
         member = members[0]
         result = {"membre": member.display_name, "reference": f"<@{member.id}>"}
+        try:
+            result["discord"] = await read_native(
+                ctx, "membre_discord", {"nom": str(member.id), "recherche": "", "page": 1},
+            )
+        except EvoError as exc:
+            result["discord"] = {"erreur": str(exc)}
         if not ctx.config.public_member_data and member.id != ctx.member.id:
             result["note"] = "Lecture des profils publics désactivée dans Evo par le Staff."
             return result

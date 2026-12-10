@@ -16,8 +16,11 @@ from utils.evo_admin import (
 )
 from utils.evo_commands import command_schemas, execute_command, prepare_command
 from utils.evo_config import EvoError
-from utils.evo_digest import digest_channels, digest_valid, guild_digest
+from utils.evo_digest import digest_channels, digest_valid, guild_digest, read_discord_message, search_discord_messages
+from utils.evo_discord_info import native_reads_valid
+from utils.evo_discord_reading import NATIVE_READS, native_question
 from utils.evo_messages import utf16_length
+from utils.evo_routing import is_writing_request
 from utils.evo_safety import clean, json_text, output_text, parse_arguments
 from utils.evo_tools import number, text, tool
 
@@ -27,8 +30,15 @@ READS = {
     spec["schema"]["name"]: spec["schema"]
     for spec in (
         tool("actualites_discord", "Discussions Discord, annonces et faits récents. Par défaut 3 jours, "
-             "recherche et salon vides pour l'ensemble. Sinon mots-clés précis et nom ou ID du salon.",
-             {"jours": number(1, 30), "recherche": text(maximum=120), "salon": text(maximum=100)}),
+             "recherche et salon vides pour l'ensemble. Au-delà de 30 jours, cible un salon ou des mots-clés. "
+             "La collecte indique ses limites et sa couverture.",
+             {"jours": number(1, 365), "recherche": text(maximum=120), "salon": text(maximum=100)}),
+        tool("lire_message_discord", "Lit directement le message dont le membre fournit le lien Discord, "
+             "même ancien. Inclut texte des embeds. Le salon doit être accessible ici.", {"lien": text(maximum=240)}),
+        tool("rechercher_messages_discord", "Recherche dans l'index Discord les messages contenant les mots demandés, "
+             "jusqu'à 365 jours. recherche obligatoire, salon vide pour les salons autorisés. "
+             "25 résultats par page, commence page 1. Le total est estimé ; une page vide ou courte ne prouve pas une absence.",
+             {"recherche": text(maximum=120), "salon": text(maximum=100), "jours": number(1, 365), "page": number(1, 400)}),
         tool("plan_discord", "Organisation du serveur et salons lisibles, par pages de 40. "
              "Utilise une recherche vide pour tout voir.", {"recherche": text(maximum=80), "page": number(1, 30)}),
     )
@@ -86,9 +96,46 @@ def private_by_default(ctx, question):
     return recap_request(question) or is_staff(ctx)
 
 
+def history_plan(question, cursor=None):
+    if not isinstance(question, str) or discord_task(question):
+        return None
+    key = search_key(question)
+    cursor = cursor if isinstance(cursor, dict) else {}
+    name, previous = cursor.get("outil"), cursor.get("parametres", {})
+    if name in {"rechercher_messages_discord", "plan_discord"} and isinstance(previous, dict):
+        page = re.fullmatch(r"(?:la )?(?:page )?(\d{1,3})(?: stp| svp)?", key)
+        following = re.fullmatch(r"(?:et )?(?:la )?(?:suite|page suivante|continue|continuer|continue la liste|les autres)(?: stp| svp)?", key)
+        if type(previous.get("page")) is int and (page or following):
+            target_page = int(page[1]) if page else previous["page"] + 1
+            maximum = 400 if name == "rechercher_messages_discord" else 30
+            if not 1 <= target_page <= maximum:
+                raise EvoError(f"Choisis une page entre 1 et {maximum}.")
+            return name, {**previous, "page": target_page}
+    links = re.findall(r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/channels/\d{1,20}/\d{1,20}/\d{1,20}", question)
+    if len(links) != 1 or question.lstrip().startswith(('"', "'", "«", ">", "`")):
+        return None
+    remaining = question.replace(links[0], "")
+    instruction = search_key(remaining)
+    if (re.search(r"\b(?:et|puis|ensuite|ainsi que)\b", instruction)
+            or re.search(r"\b(?:roles?|membres?|permissions?|droits)\b", instruction)):
+        return None
+    read_intent = re.match(r"^(?:(?:evo|bonjour|salut|stp|svp|peux tu|tu peux|pourrais tu|tu pourrais|me|m) )*"
+                           r"(?:lis|lire|consulte|montre|resume|resumer|analyse|explique)\b", instruction)
+    if is_writing_request(question) and (not read_intent or re.search(r'["«»“”\n]', remaining)):
+        return None
+    if not instruction or read_intent or re.search(r"\b(?:contient|dit)\b", instruction):
+        return "lire_message_discord", {"lien": links[0]}
+    return None
+
+
 def operations(ctx, question):
     if recap_request(question):
-        return [READS["actualites_discord"]]
+        selected = [READS["actualites_discord"]]
+        if re.search(r"\b(?:retrouve|cherche|recherche|historique|anciens?)\b|discord(?:app)?\.com/channels/", question, re.I):
+            selected.extend(READS[name] for name in ("rechercher_messages_discord", "lire_message_discord"))
+        if native_question(question):
+            selected.extend(NATIVE_READS.values())
+        return selected
     return [*READS.values(), *command_schemas(ctx), *admin_read_schemas(ctx), *admin_schemas(ctx)]
 
 
@@ -102,6 +149,8 @@ def confirmation_choice(content):
 
 
 def check_sources(ctx):
+    if not native_reads_valid(ctx):
+        raise EvoError("Les permissions de lecture Discord ont changé. Consultation interrompue.")
     if ctx.inspected_staff and not (ctx.ephemeral and is_staff(ctx) and admin_read_valid(ctx)):
         raise EvoError("Les permissions administratives ont changé. Consultation interrompue.")
     if ctx.digest_channels and not digest_valid(ctx):
@@ -125,13 +174,19 @@ async def discord_read(ctx, name, arguments):
     await ctx.ensure_access()
     if name == "actualites_discord":
         result = await guild_digest(ctx, **arguments)
+    elif name == "lire_message_discord":
+        result = await read_discord_message(ctx, **arguments)
+    elif name == "rechercher_messages_discord":
+        result = await search_discord_messages(ctx, **arguments)
     elif name == "etat_discord":
         if not ctx.ephemeral or not is_staff(ctx):
             raise EvoError("Lecture administrative réservée au Staff.")
         ctx.inspected_staff = True
         result = await admin_read(ctx, **arguments)
-    else:
+    elif name == "plan_discord":
         result = _inventory(ctx, **arguments)
+    else:
+        raise EvoError("Lecture Discord non disponible.")
     check_sources(ctx)
     return result
 

@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -9,7 +9,7 @@ import pytest
 from tests_evo.helpers import Channel, Guild, config, context
 from utils import evo_digest
 from utils.evo_config import EvoError
-from utils.evo_digest import digest_channels, digest_valid, guild_digest
+from utils.evo_digest import digest_channels, digest_valid, guild_digest, read_discord_message
 from utils.evo_safety import json_text
 
 
@@ -25,7 +25,10 @@ def history(channel, *messages, error=None, before_end=None):
         channel.queries.append(kwargs)
         if error:
             raise error
-        for item in messages[:kwargs["limit"]]:
+        available = sorted(messages, key=lambda item: item.id, reverse=True)
+        if isinstance(kwargs.get("before"), discord.Object):
+            available = [item for item in available if item.id < kwargs["before"].id]
+        for item in available[:kwargs["limit"]]:
             yield item
         if before_end:
             before_end()
@@ -201,8 +204,9 @@ async def test_budget_prioritizes_channel_diversity_and_pinned_messages():
     history(ctx.guild.get_channel(30), message(2011, "Démonstration"))
     result = await guild_digest(ctx)
     assert len(json_text(result).encode()) <= 9500
-    assert result["couverture"]["messages_lus"] == 101
-    assert result["couverture"]["salons_au_plafond"] == 1
+    assert result["couverture"]["messages_lus"] == 151
+    assert result["couverture"]["salons_au_plafond"] == 0
+    assert result["couverture"]["parcours_complet"]
     assert result["couverture"]["extraits"] < 101
     assert {"https://discord.com/channels/1/10/1090", "https://discord.com/channels/1/30/2011"} <= ctx.sources
 
@@ -374,3 +378,206 @@ async def test_public_response_in_private_thread_never_reads_its_messages():
     result = await guild_digest(ctx)
     assert not result["messages"]
     assert not any(c.queries for c in ctx.guild.threads)
+
+
+@pytest.mark.asyncio
+async def test_search_reads_beyond_the_first_hundred_messages():
+    ctx = setup_ctx()
+    history(ctx.channel, *(message(2000 - i, "Projet retrouvé" if i == 124 else "Conversation récente")
+                           for i in range(125)))
+    result = await guild_digest(ctx, salon="general", recherche="projet retrouve")
+    assert [row["texte"] for row in result["messages"]] == ["Projet retrouvé"]
+    assert result["couverture"]["messages_lus"] == 125
+    assert result["couverture"]["parcours_complet"]
+    assert len(ctx.channel.queries) == 2
+    assert ctx.channel.queries[1]["before"].id == 1901
+    assert ctx.channel.queries[1]["after"] == ctx.channel.queries[0]["after"]
+
+
+@pytest.mark.asyncio
+async def test_search_cap_cannot_be_reported_as_proof_of_absence():
+    ctx = setup_ctx()
+    history(ctx.channel, *(message(2000 - i, "Projet recherché" if i == 510 else "Discussion")
+                           for i in range(520)))
+    result = await guild_digest(ctx, salon="general", recherche="projet")
+    assert not result["messages"]
+    assert len(ctx.channel.queries) == 5
+    assert result["couverture"]["messages_lus"] == 500
+    assert result["couverture"]["salons_au_plafond"] == 1
+    assert result["couverture"]["salons_partiels"] == 1
+    assert not result["couverture"]["parcours_complet"]
+    assert "aucune conclusion d'absence" in ctx.digest_report
+
+
+@pytest.mark.asyncio
+async def test_page_timeout_keeps_the_messages_already_read():
+    ctx = setup_ctx()
+    calls = []
+
+    async def read(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            for i in range(100):
+                yield message(2000 - i, "Discussion")
+        else:
+            yield message(1900, "Projet confirmé")
+            raise TimeoutError()
+
+    ctx.channel.history = read
+    result = await guild_digest(ctx, salon="general", recherche="projet")
+    assert result["messages"][0]["texte"] == "Projet confirmé"
+    assert result["couverture"]["messages_lus"] == 101
+    assert result["couverture"]["salons_en_echec"] == 0
+    assert result["couverture"]["salons_en_echec_partiel"] == 1
+    assert not result["couverture"]["parcours_complet"]
+
+
+@pytest.mark.asyncio
+async def test_global_timeout_keeps_an_unfinished_page(monkeypatch):
+    ctx = setup_ctx()
+    monkeypatch.setattr(evo_digest, "_WINDOW_SECONDS", 0.02)
+    closed = []
+
+    async def read(**kwargs):
+        try:
+            yield message(800, "Projet confirmé")
+            await asyncio.Event().wait()
+        finally:
+            closed.append(True)
+
+    ctx.channel.history = read
+    result = await guild_digest(ctx, salon="general")
+    assert closed == [True]
+    assert result["couverture"]["messages_lus"] == 1
+    assert result["couverture"]["salons_partiels"] == 1
+    assert not result["couverture"]["parcours_complet"]
+
+
+@pytest.mark.asyncio
+async def test_pagination_gives_other_channels_a_turn(monkeypatch):
+    ctx = setup_ctx()
+    monkeypatch.setattr(evo_digest, "_WORKERS", 1)
+    order = []
+    history(ctx.channel, *(message(2000 - i, "Discussion") for i in range(150)))
+
+    def traced(channel):
+        original = channel.history
+
+        async def read(**kwargs):
+            order.append(channel.id)
+            async for row in original(**kwargs):
+                yield row
+
+        channel.history = read
+
+    traced(ctx.channel)
+    traced(ctx.guild.get_channel(30))
+    await guild_digest(ctx)
+    assert order == [10, 30, 10]
+
+
+@pytest.mark.asyncio
+async def test_channel_inventory_does_not_consume_the_history_read():
+    from utils.evo_operations import discord_read
+
+    ctx = setup_ctx()
+    history(ctx.channel, message(800, "Projet confirmé"))
+    await discord_read(ctx, "plan_discord", {"recherche": "", "page": 1})
+    result = await guild_digest(ctx, salon="general")
+    assert result["messages"][0]["texte"] == "Projet confirmé"
+
+
+@pytest.mark.asyncio
+async def test_targeted_search_can_cover_a_year():
+    ctx = setup_ctx()
+    history(ctx.channel, message(800, "Projet ancien", age=24 * 180))
+    result = await guild_digest(ctx, jours=365, salon="general", recherche="projet")
+    assert result["messages"][0]["texte"] == "Projet ancien"
+    query = ctx.channel.queries[0]
+    assert query["before"] - query["after"] == timedelta(days=365)
+
+
+@pytest.mark.asyncio
+async def test_exact_message_reads_old_bot_content_and_embeds_without_history_scan():
+    ctx = setup_ctx()
+    item = message(800, "Texte ancien " * 30 + "https://example.org/secret", age=24 * 500, bot=True)
+    item.embeds = [discord.Embed(title="Annonce", description="Détail confirmé")]
+    item.attachments = [NS(filename="image.png")]
+    ctx.channel.fetch_message = AsyncMock(return_value=item)
+    result = await read_discord_message(ctx, "https://ptb.discord.com/channels/1/10/800")
+    row, = result["messages"]
+    assert "Détail confirmé" in row["texte"]
+    assert len(row["texte"]) > 200
+    assert row["pieces_jointes"] == 1
+    assert "example.org" not in row["texte"]
+    assert row["source"] == "https://discord.com/channels/1/10/800"
+    assert ctx.sources == {row["source"]}
+    ctx.channel.fetch_message.assert_awaited_once_with(800)
+    assert not any(channel.queries for channel in ctx.guild.text_channels)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lien", [
+    "https://example.org/channels/1/10/800", "https://discord.com/channels/2/10/800",
+    "https://discord.com/channels/@me/10/800", "https://discord.com/channels/1/10/0",
+    "https://discord.com/channels/1/10/18446744073709551616",
+    "https://discord.com/channels/1/10/800?redirect=example.org",
+])
+async def test_invalid_message_links_do_not_contact_discord(lien):
+    ctx = setup_ctx()
+    ctx.channel.fetch_message = AsyncMock()
+    with pytest.raises(EvoError):
+        await read_discord_message(ctx, lien)
+    ctx.channel.fetch_message.assert_not_awaited()
+    assert not ctx.sources
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", ["public", 2, 99])
+async def test_exact_message_requires_shared_permissions_and_private_response(denied):
+    ctx = setup_ctx()
+    source = ctx.guild.get_channel(20)
+    source.fetch_message = AsyncMock(return_value=message(800, "Interne"))
+    ctx.ephemeral = denied != "public"
+    if denied != "public":
+        source.denied.add(denied)
+    with pytest.raises(EvoError, match="non accessible"):
+        await read_discord_message(ctx, "https://discord.com/channels/1/20/800")
+    source.fetch_message.assert_not_awaited()
+    assert not ctx.sources
+
+
+@pytest.mark.asyncio
+async def test_exact_private_message_can_be_read_ephemerally():
+    ctx = setup_ctx()
+    ctx.ephemeral = True
+    source = ctx.guild.get_channel(20)
+    source.fetch_message = AsyncMock(return_value=message(800, "Interne"))
+    result = await read_discord_message(ctx, "https://discord.com/channels/1/20/800")
+    assert result["messages"][0]["texte"] == "Interne"
+    assert digest_valid(ctx)
+    ctx.ephemeral = False
+    assert not digest_valid(ctx)
+
+
+@pytest.mark.asyncio
+async def test_exact_message_revocation_blocks_source_registration():
+    ctx = setup_ctx()
+    source = ctx.guild.get_channel(30)
+
+    async def fetch(identifier):
+        source.denied.add(ctx.member.id)
+        return message(identifier, "Confidentiel")
+
+    source.fetch_message = fetch
+    with pytest.raises(EvoError, match="changé"):
+        await read_discord_message(ctx, "https://discord.com/channels/1/30/800")
+    assert not ctx.sources
+
+
+@pytest.mark.asyncio
+async def test_exact_private_thread_message_checks_membership_even_for_managers():
+    ctx = private_context(manager=True)
+    ctx.channel.fetch_message = AsyncMock(return_value=message(800, "Fil privé"))
+    await read_discord_message(ctx, "https://discord.com/channels/1/61/800")
+    assert {call.args[0] for call in ctx.channel.fetch_member.await_args_list} == {ctx.member.id, ctx.guild.me.id}
