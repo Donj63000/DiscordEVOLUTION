@@ -17,8 +17,8 @@ from utils.evo_budget import Budget
 from utils.evo_budget_store import ConsoleBudgetStore
 from utils.evo_config import EvoConfig, EvoError, NANO
 from utils.evo_messages import split_messages
-from utils.evo_admin import is_staff
 from utils.evo_operations import Approval, check_sources, confirmation_choice, private_by_default
+from utils.evo_routing import publication_target
 from utils.evo_safety import ToolContext, clean, output_text
 from utils.evo_exo import share_session, revoke_session, clear_member_shares, clear_shares
 from utils.evo_images import ImageResult, ImageService, ImageSession, ImageSessions, ensure_image_access, image_intent
@@ -337,13 +337,14 @@ class EvoCog(commands.Cog):
             self._seen_triggers.popitem(last=False)
         user_key = (ctx.guild.id, ctx.member.id)
         origin = ctx.origin_message
+        publication = publication_target(question) is not None
         previous_image = self._image_sessions.get(ctx.session_key)
-        intent = image_mode or image_intent(
+        intent = image_mode or (None if publication else image_intent(
             question, has_inputs=bool(attachments) or getattr(origin, "reference", None) is not None,
             has_previous=previous_image is not None,
-        )
-        image_request = bool(intent or attachments)
-        maximum = 4000 if image_request else 1200
+        ))
+        image_request = not publication and bool(intent or attachments)
+        maximum = 6000 if publication else 4000 if image_request else 1200
         if len(question) > maximum or (not question.strip() and not prompt_if_empty and not attachments):
             await send(f"Écris une demande de 1 à {maximum:,} caractères.".replace(",", " "))
             return
@@ -411,13 +412,27 @@ class EvoCog(commands.Cog):
                 if ctx.proposal is not None:
                     if len(self._proposals) >= 32:
                         raise EvoError("Trop de demandes attendent une confirmation. Réessaie dans deux minutes.")
+                    body = getattr(ctx.proposal, "body", "")
+                    if body and not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
+                        raise EvoError("Le bot doit pouvoir joindre des fichiers pour afficher le texte intégral à confirmer.")
                     view = Approval(self, ctx)
                     self._proposals[user_key] = view
+                    buffer = BytesIO(body.encode("utf-8")) if body else None
+                    file = discord.File(buffer, filename="annonce-a-publier.txt") if buffer is not None else None
                     try:
-                        view.message = await send(ctx.proposal.preview, view=view)
+                        options = {"view": view}
+                        if file is not None:
+                            options["file"] = file
+                        view.message = await send(ctx.proposal.preview, **options)
+                        if not ctx.ephemeral:
+                            self._remember_reply(ctx, view.message)
                     except BaseException:
                         view.discard()
                         raise
+                    finally:
+                        if file is not None:
+                            file.close()
+                            buffer.close()
                     return
                 reply_parts = ()
                 for part in split_messages(output_text(
@@ -429,7 +444,7 @@ class EvoCog(commands.Cog):
                         ctx.before_publish()
                     check_sources(ctx)
                     message = await send(part)
-                    if not ctx.ephemeral and not ctx.digest_report:
+                    if not ctx.ephemeral:
                         reply_parts = self._remember_reply(ctx, message, previous_parts=reply_parts)
         except EvoError as exc:
             if ctx.image_result is not None:
@@ -464,7 +479,7 @@ class EvoCog(commands.Cog):
     @app_commands.command(name="evo", description="Discute avec Evo, crée ou retouche une image, ou confie-lui une tâche.")
     @app_commands.describe(question="Ta question dans ce salon, en langage naturel.",
                            approfondir="Autorise un spécialiste supplémentaire dans le même budget.",
-                           prive="Visible uniquement par toi. Automatique pour le Staff et les synthèses du serveur.",
+                           prive="Visible uniquement par toi si activé. Par défaut, Evo répond dans ce salon.",
                            image1="Première photo à modifier ou à intégrer au montage.",
                            image2="Deuxième référence pour le montage.", image3="Troisième référence.",
                            image4="Quatrième référence.")
@@ -547,7 +562,7 @@ class EvoCog(commands.Cog):
                                     allowed_mentions=NO_MENTIONS)
             return
         ctx.origin_message = message
-        ctx.ephemeral = is_staff(ctx)
+        ctx.ephemeral = False
         log.debug("evo message trigger_id=%s mentioned=%s replied=%s",
                   message.id, mentioned, replied)
 
@@ -555,12 +570,6 @@ class EvoCog(commands.Cog):
             options = {"view": view} if view is not None else {}
             if file is not None:
                 options["file"] = file
-            if ctx.ephemeral:
-                try:
-                    return await ctx.member.send(content, allowed_mentions=NO_MENTIONS,
-                                                 suppress_embeds=True, **options)
-                except discord.Forbidden:
-                    raise EvoError("Active tes messages privés pour cette réponse ou utilise /evo.") from None
             return await message.reply(content, mention_author=False, allowed_mentions=NO_MENTIONS,
                                        suppress_embeds=True, **options)
 
@@ -569,9 +578,9 @@ class EvoCog(commands.Cog):
                 images = tuple(getattr(message, "attachments", ()))
                 options = {"attachments": images} if images else {}
                 await self._run(ctx, question, message.id, send, prompt_if_empty=mentioned or named, **options)
-            except EvoError:
-                await message.reply("Je n’ai pas pu t’envoyer de message privé. Utilise /evo dans ce salon.",
-                                    mention_author=False, allowed_mentions=NO_MENTIONS)
+            except (EvoError, discord.HTTPException) as exc:
+                log.warning("evo conversation delivery failed trigger_id=%s channel_id=%s type=%s",
+                            message.id, message.channel.id, type(exc).__name__)
 
     @app_commands.command(name="evo-exo", description="Partage ou révoque l'état courant de ton atelier dans ce salon.")
     @app_commands.describe(partager="Autorise Evo à utiliser l'état courant de ton atelier dans ce salon.")

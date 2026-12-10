@@ -133,7 +133,7 @@ def is_staff(ctx) -> bool:
 
 
 def admin_schemas(ctx) -> list[dict]:
-    return _SCHEMAS.copy() if getattr(ctx, "ephemeral", False) and is_staff(ctx) else []
+    return _SCHEMAS.copy() if is_staff(ctx) else []
 
 
 def admin_read_schemas(ctx) -> list[dict]:
@@ -142,8 +142,8 @@ def admin_read_schemas(ctx) -> list[dict]:
 
 def _admit(ctx):
     ctx.check()
-    if not getattr(ctx, "ephemeral", False) or not is_staff(ctx):
-        raise EvoError("Administration réservée au Staff via /evo en réponse privée.")
+    if not is_staff(ctx):
+        raise EvoError("Administration réservée au Staff autorisé.")
 
 
 def _permission(ctx, *flags, channel=None):
@@ -246,6 +246,8 @@ def _identity(item):
 
 
 async def admin_read(ctx, **args) -> dict:
+    if not ctx.ephemeral:
+        raise EvoError("L'inventaire administratif détaillé nécessite /evo avec prive:true.")
     await ctx.ensure_access()
     _admit(ctx)
     try:

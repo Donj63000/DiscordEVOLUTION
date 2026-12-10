@@ -348,40 +348,26 @@ class ImageDiscordWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(item.files for item in self.published))
         self.assertEqual((await self.budget.status())["image_calls"], 0)
 
-    async def test_staff_private_delivery_can_be_edited_by_reply_in_the_same_direct_message(self):
+    async def test_staff_image_stays_in_the_originating_conversation_and_supports_reply_edits(self):
         role = NS(id=11, name="Staff", managed=False)
         self.ctx.guild.roles = [role]
         self.ctx.member.roles = [role]
-        private = MagicMock(spec=discord.DMChannel)
-        private.id = 987
-        private.fetch_message = AsyncMock(side_effect=self.fetch_message)
-
-        async def send_private(content=None, **options):
-            return await self.deliver(content, target="dm", delivery_channel=private, **options)
-
-        self.ctx.member.send = AsyncMock(side_effect=send_private)
+        self.ctx.member.send = AsyncMock()
         original = self.message(160, "Evo, crée un logo de guilde")
         await self.cog.on_message(original)
-        original.reply.assert_not_awaited()
+        self.ctx.member.send.assert_not_awaited()
         first = self.latest_image()
-        self.assertEqual(first.message.channel.id, private.id)
-        self.assertEqual(first.target, "dm")
+        self.assertEqual(first.message.channel.id, self.channel.id)
+        self.assertEqual(first.target, "reply")
         followup = self.message(161, "Ajoute le nom Évolution", reference=first.message.id)
-        followup.guild = None
-        followup.channel = private
-        followup.reference.channel_id = private.id
-        followup.reply = AsyncMock(side_effect=send_private)
         await self.cog.on_message(followup)
         self.assertEqual(len(self.transport.calls), 2)
         self.assertEqual(self.transport.calls[1]["images"][0].data, first.files[0][1])
-        self.assertEqual(self.latest_image().target, "dm")
-        self.assertIn((1, 10, 2, "private"), self.cog._image_sessions.items)
-        self.assertNotIn((1, 10, 2), self.cog._image_sessions.items)
+        self.assertEqual(self.latest_image().target, "reply")
+        self.assertIn((1, 10, 2), self.cog._image_sessions.items)
+        self.assertNotIn((1, 10, 2, "private"), self.cog._image_sessions.items)
         other = self.message(162, "Ajoute mon nom", reference=self.latest_image().message.id,
                              author=self.ctx.guild.get_member(3))
-        other.guild = None
-        other.channel = private
-        other.reference.channel_id = private.id
         await self.cog.on_message(other)
         other.reply.assert_not_awaited()
         self.assertEqual(len(self.transport.calls), 2)

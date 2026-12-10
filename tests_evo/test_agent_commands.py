@@ -109,6 +109,12 @@ async def agent(monkeypatch):
         async def resetwarnings(call, member: discord.Member):
             received.append(member.id)
 
+        @bot.command(name="warnings")
+        @commands.has_role("Staff")
+        async def warnings(call, member: discord.Member):
+            received.append(("warnings", member.id))
+            await call.send(f"{member.display_name} a 2 avertissements.")
+
         @bot.command(name="interdit")
         async def interdit(call):
             received.append("inattendu")
@@ -242,13 +248,73 @@ async def test_command_filters_staff_routes_again_at_click(agent):
     ctx.member._roles.append(201)
     plan = await command(ctx, "resetwarnings", str(USER))
     ctx.ephemeral = False
-    with pytest.raises(EvoError):
-        await execute_command(ctx, "commande_discord", plan)
+    with pytest.raises(EvoError, match="/evo prive:true"):
+        await command(ctx, "resetwarnings", str(USER))
     ctx.ephemeral = True
     ctx.member._roles.remove(201)
     with pytest.raises(EvoError):
         await execute_command(ctx, "commande_discord", plan)
     assert not received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["component", "message"])
+async def test_sensitive_command_requires_explicit_private_context_before_any_send(agent, monkeypatch, mode):
+    ctx, _, received = agent
+    ctx.member._roles.append(201)
+    direct, public = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(discord.Member, "send", direct)
+    monkeypatch.setattr(discord.Message, "reply", public)
+    interaction = ctx.interaction
+    if mode == "message":
+        confirmation(ctx)
+    ctx.ephemeral = False
+    with pytest.raises(EvoError, match="/evo prive:true"):
+        await command(ctx, "warnings", str(USER))
+    ctx.ephemeral = True
+    plan = await command(ctx, "warnings", str(USER))
+    ctx.ephemeral = False
+    with pytest.raises(EvoError, match="/evo prive:true"):
+        await execute_command(ctx, "commande_discord", plan)
+    assert not received
+    direct.assert_not_awaited()
+    public.assert_not_awaited()
+    interaction.followup.send.assert_not_awaited()
+    ctx.ephemeral = True
+    result = await execute_command(ctx, "commande_discord", plan)
+    assert result["commande_executee"] and received == [("warnings", USER)]
+    if mode == "message":
+        direct.assert_awaited_once()
+        interaction.followup.send.assert_not_awaited()
+    else:
+        direct.assert_not_awaited()
+        interaction.followup.send.assert_awaited_once()
+        assert interaction.followup.send.await_args.kwargs["ephemeral"]
+    public.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["component", "message"])
+async def test_ordinary_command_keeps_public_delivery(agent, monkeypatch, mode):
+    ctx, _, received = agent
+    ctx.ephemeral = False
+    direct, public = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(discord.Member, "send", direct)
+    monkeypatch.setattr(discord.Message, "reply", public)
+    interaction = ctx.interaction
+    if mode == "message":
+        confirmation(ctx)
+    result = await execute_command(ctx, "commande_discord", await command(ctx, "ping"))
+    assert result["commande_executee"] and received == [USER]
+    assert "dans cette conversation" in result["message"]
+    direct.assert_not_awaited()
+    if mode == "message":
+        public.assert_awaited_once()
+        interaction.followup.send.assert_not_awaited()
+    else:
+        public.assert_not_awaited()
+        interaction.followup.send.assert_awaited_once()
+        assert not interaction.followup.send.await_args.kwargs["ephemeral"]
 
 
 @pytest.mark.asyncio

@@ -84,8 +84,8 @@ def _pairs(pairs):
     return result
 
 
-def parse_arguments(raw: str, schema: dict) -> dict:
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 4096:
+def parse_arguments(raw: str, schema: dict, *, max_bytes: int = 4096) -> dict:
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > max_bytes:
         raise EvoError("Arguments d'outil trop longs.")
     def invalid(_):
         raise ValueError("Nombre non fini")
@@ -161,6 +161,7 @@ class ToolContext:
     image_handler: object | None = None
     image_result: object | None = None
     image_requires_history: bool = False
+    publication_target: str = ""
 
     @property
     def session_key(self):

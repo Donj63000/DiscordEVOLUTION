@@ -40,6 +40,167 @@ _ALSO_ACT = re.compile(
 )
 
 
+def _publication_instruction(question: str) -> tuple[str, str, dict[int, str]]:
+    request = re.sub(r"^\s*(?:salut\s+|bonjour\s+)?evo\s*[:,]\s*", "", question, flags=re.I)
+    visible = list(request)
+    quoted = {}
+    position = 0
+    while position < len(request):
+        character = request[position]
+        single_quote = character == "'" and (position == 0 or not request[position - 1].isalnum())
+        if character in {'"', '«', '“', '‘', '`'} or single_quote:
+            closing = {'"': '"', '«': '»', '“': '”', '‘': '’', '`': '`', "'": "'"}[character]
+            ending = re.search(r"'(?=\s|$|[.,;:!?])", request[position + 1:]) if single_quote else None
+            end = (position + 1 + ending.start() if ending else -1) if single_quote else request.find(closing, position + 1)
+            if end < 0:
+                visible[position:] = ' ' * (len(request) - position)
+                break
+            quoted[position] = request[position + 1:end]
+            visible[position:end + 1] = ' ' * (end + 1 - position)
+            visible[position] = '\ufffc'
+            position = end + 1
+            continue
+        if character == '\n' or character == ':' and not (
+            position and request[position - 1].isdigit() and request[position + 1:position + 2].isdigit()
+            or request[position + 1:position + 3] == '//'
+        ):
+            visible[position:] = ' ' * (len(request) - position)
+            break
+        position += 1
+    return request, ''.join(visible), quoted
+
+
+def _publication_header(instruction: str) -> str:
+    verb = re.search(r"\b(?:publie[rz]?|publiez|poste[rz]?|postez|envoie|envoyer|envoyez|annonce[rz]?|"
+                     r"r[eé]dige[rz]?|[eé]cris|[eé]crire|cr[eé]e[rz]?|compose[rz]?)\b", instruction, re.I)
+    if verb:
+        body = re.search(r"\b(?:(?:pour|afin de)\s+(?:dire|annoncer|expliquer|informer|pr[eé]venir|pr[eé]senter)|"
+                         r"disant|annon[çc]ant|que|qui|dans lequel|dans laquelle|avec le texte)\b",
+                         instruction[verb.end():], re.I)
+        if body:
+            cut = verb.end() + body.start()
+            instruction = instruction[:cut] + ' ' * (len(instruction) - cut)
+    return instruction
+
+
+def publication_target(question: str) -> str | None:
+    if not isinstance(question, str) or not question.strip() or question.lstrip().startswith(('"', "'", '«', '“', '‘', '>', '`')):
+        return None
+    request, instruction, quoted = _publication_instruction(question)
+    key = _words(instruction)
+    key = re.sub(r"^est ce que ", "", key)
+    publication = r"(?:publie|publier|publiez|poste|poster|postez|envoie|envoyer|envoyez)"
+    direct = re.match(_POLITE + r"(?:(?:puis|ensuite|et) )?" + publication + r"\b", key)
+    chained = re.search(r"\b(?:puis|ensuite|et) " + publication + r"\b", key)
+    drafting = _DRAFT.match(key) or re.match(_POLITE + r"(?:ecris|ecrire|redige|rediger) (?:dans|sur|a)\b", key)
+    if not (direct or chained or drafting):
+        return None
+    if (re.search(r"\b(?:brouillon|sans (?:le |la |les |l )?(?:publier|poster|envoyer)|"
+                  r"ne pas (?:le |la |les |l )?(?:publier|poster|envoyer))\b", key)
+            or re.search(r"\bne (?:le |la |les |l |me |nous )?" + publication + r" (?:pas|jamais|plus)\b", key)):
+        return None
+    instruction = _publication_header(instruction)
+    if direct and re.search(r"\b(?:en mp|en prive|par mp|par message prive|en message prive|en messages prives)\b", _words(instruction)):
+        destinations = re.search(r"\b(?:dans|sur)\s+(?:(?:le|ce|notre)\s+)?(?:salon|canal)\b|<#\d+>|(?<!\w)#[\w-]+", instruction, re.I)
+        if not destinations:
+            return None
+    head = _words(re.split(r"\b(?:dans|sur|à|a)\b", instruction, maxsplit=1, flags=re.I)[0])
+    if (re.search(r"\b(?:images?|photos?|montages?|fichiers?|videos?|documents?|pdf)\b", head)
+            and not re.search(r"\b(?:messages?|textes?|annonces?|brouillons?|traductions?)\b", head)):
+        return None
+    targets = []
+    destination = re.compile(r"\b(dans|sur|à|a)\s+(?:(?:le|ce|notre|un)\s+)?(?:(salon|canal|channel|fil)\s+)?", re.I)
+    for match in destination.finditer(instruction):
+        suffix = request[match.end():]
+        masked_suffix = instruction[match.end():]
+        offset = len(suffix) - len(suffix.lstrip())
+        start = match.end() + offset
+        raw = suffix.lstrip()
+        marked = re.match(r"(<#[0-9]{1,20}>|#[^\s,;:!?<>]+|[0-9]{15,20})(?![0-9])", raw)
+        if marked:
+            target = marked[1].rstrip('.!?')
+        elif start in quoted:
+            target = quoted[start].strip()
+        else:
+            candidate = masked_suffix.strip()
+            candidate = re.split(r"\s+(?:pour|afin|avec|disant|annonçant|annoncant|que|qui|dont|stp|svp|"
+                                 r"s['’]il|et|puis|ensuite|sur\s+(?:le|notre)\s+serveur)\b|[,.!?;:]",
+                                 candidate, maxsplit=1, flags=re.I)[0]
+            target = candidate.strip()
+        if not target and re.search(r"\bce (?:salon|canal|fil)\b", _words(match[0])):
+            target = 'ici'
+        if not target:
+            continue
+        if _words(target) in {'ici', 'ce salon', 'ce canal', 'cette conversation', 'ce fil'}:
+            target = 'ici'
+        if not match[2] and not marked and match[1].casefold() in {'sur', 'à', 'a'}:
+            continue
+        if (len(target) > 120 or re.search(r"[@<>\r\n]", target) and not re.fullmatch(r"<#[0-9]{1,20}>", target)
+                or re.match(r"^(?:un |une |le |la |les |l |mon |ma |mes |ton |ta |tes |quel|lequel|laquelle|"
+                            r"lesquels|lesquelles|mp\b|prive\b|style\b|format\b|ton\b|langue\b)", _words(target))):
+            continue
+        if target not in targets:
+            targets.append(target)
+    if direct and re.search(r"\bici\b", key) and not targets:
+        targets.append('ici')
+    outside_mentions = set(re.findall(r"<#[0-9]{1,20}>|(?<!\w)#[^\s,;:!?<>]+", instruction))
+    if len(targets) > 1 or len(outside_mentions) > 1:
+        return ''
+    if targets:
+        if re.search(r"\b(?:dans|sur)\b.+\bet\s+(?!publie\b|poste\b|envoie\b)[\w#<]", instruction, re.I):
+            return ''
+        return targets[0]
+    if direct and re.search(r"\benvoie(?:r|z)?\b.*\b(?:a|aux)\b", key):
+        return None
+    return '' if direct or chained else None
+
+
+def publication_read_request(question: str) -> str | None:
+    target = publication_target(question)
+    if target is None:
+        return None
+    request, instruction, quoted = _publication_instruction(question)
+    instruction = _publication_header(instruction)
+    publication = r"(?:publie[rz]?|publiez|poste[rz]?|postez|envoie|envoyer|envoyez)"
+    chained = re.search(r"\b(?:puis|ensuite|et)\s+" + publication + r"\b", instruction, re.I)
+    if chained:
+        start, end = 0, chained.start()
+    else:
+        verb = re.search(r"\b" + publication + r"\b", instruction, re.I)
+        if not verb:
+            return None
+        start, end = verb.end(), len(instruction.rstrip())
+        destination = re.compile(r"\b(?:dans|sur|à|a)\s+(?:(?:le|ce|notre|un)\s+)?(?:(?:salon|canal|channel|fil)\s+)?", re.I)
+        for match in destination.finditer(instruction, start):
+            suffix = request[match.end():]
+            position = match.end() + len(suffix) - len(suffix.lstrip())
+            raw = quoted.get(position, suffix.lstrip())
+            if target and (re.match(re.escape(target) + r"(?![\w-])", raw, re.I)
+                           or target == 'ici' and re.search(r"\b(?:ici|ce salon|ce canal|ce fil|cette conversation)\b",
+                                                          _words(match[0] + raw))):
+                end = match.start()
+                break
+    key = _words(instruction[start:end])
+    lookup = re.search(
+        r"\b(?:derniers?|dernieres?|recents?|recentes?) (?:messages?|discussions?|conversations?|sorties?|activites?|evenements?|annonces?)\b|"
+        r"\b(?:historique|logs?|statistiques|calendrier|annuaire)\b|"
+        r"\b(?:mes|tes|ses|nos|vos|leurs) (?:roles?|permissions?|droits?|metiers?|sorties?|activites?|inscriptions?)\b|"
+        r"\b(?:liste|nombre|classement|bilan|recapitulatif|resume|synthese|point)\b.*\b(?:membres?|roles?|permissions?|droits?|"
+        r"discussions?|messages?|conversations?|sorties?|activites?|evenements?|inscriptions?|metiers?|anniversaires?|absences?)\b|"
+        r"\b(?:messages?|discussions?|conversations?|sorties?|activites?|evenements?) (?:de |du |des )?(?:serveur|guilde|hier|aujourd hui|cette semaine)\b",
+        key,
+    )
+    query = re.match(_POLITE + r"(?:cherche|chercher|recherche|rechercher|verifie|verifier|consulte|consulter|"
+                     r"recupere|recuperer|lis|lire|parcours|parcourir|inspecte|inspecter|regarde|regarder|"
+                     r"quels?|quelles?|qui|combien)\b", key)
+    mutation = chained and re.match(_POLITE + r"(?:cree|creer|annule|annuler|modifie|modifier|supprime|supprimer|"
+                                    r"retire|retirer|ajoute|ajouter|renomme|renommer|attribue|attribuer|"
+                                    r"bannis|bannir|exclus|exclure|expulse|expulser|organise|organiser|inscris|inscrire)\b", key)
+    if not (lookup or query or mutation and not is_writing_request(request[start:end])):
+        return None
+    return request[start:end].strip(" \t\r\n,;.!?") or None
+
+
 def is_writing_request(question: str) -> bool:
     """Je sépare un texte à transformer d'une lecture ou action réellement demandée.
 
@@ -49,6 +210,8 @@ def is_writing_request(question: str) -> bool:
     conserve ses outils et ses contrôles d'autorisation.
     """
     if not isinstance(question, str) or question.lstrip().startswith(('"', "'", "«", ">", "`")):
+        return False
+    if publication_target(question) is not None:
         return False
     # Un vocatif n'est pas le début d'un texte fourni.
     request = re.sub(r"^\s*(?:salut\s+|bonjour\s+)?evo\s*[:,]\s*", "", question, flags=re.I)

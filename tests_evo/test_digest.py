@@ -299,8 +299,8 @@ async def test_discord_recap_tool_keeps_verified_sources_and_rechecks_before_pub
 
     ctx = setup_ctx()
     question = "Quoi de neuf en ce moment ?"
-    ctx.ephemeral = private_by_default(ctx, question)
-    assert ctx.ephemeral
+    assert not private_by_default(ctx, question)
+    ctx.ephemeral = True
     tool, = operations(ctx, question)
     assert tool["name"] == "actualites_discord"
     args = parse_arguments('{"jours":3,"recherche":"","salon":""}', tool["parameters"])

@@ -85,7 +85,7 @@ def test_schema_and_unambiguous_staff_role(ctx, monkeypatch):
         assert schema["strict"] and props["required"] == list(props["properties"])
         assert props["additionalProperties"] is False
     ctx.ephemeral = False
-    assert not admin_schemas(ctx)
+    assert len(admin_schemas(ctx)) == 5
     ctx.guild.roles.append(role(8, "Staff", 12))
     assert not is_staff(ctx)
     monkeypatch.setenv("EVO_STAFF_ROLE_IDS", "4")
@@ -96,10 +96,10 @@ def test_schema_and_unambiguous_staff_role(ctx, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_admin_bit_alone_or_public_invocation_cannot_delegate(ctx):
+async def test_staff_can_prepare_in_the_channel_but_admin_bit_alone_cannot_delegate(ctx):
     ctx.ephemeral = False
-    with pytest.raises(EvoError, match="Staff"):
-        await prepare_admin(ctx, "admin_membre", moderation())
+    preview, plan = await prepare_admin(ctx, "admin_membre", moderation())
+    assert preview and plan["actor"] == str(ctx.member.id)
     ctx.ephemeral = True
     ctx.member.roles = [ctx.guild.default_role]
     assert ctx.member.guild_permissions.administrator
@@ -351,7 +351,8 @@ async def test_real_discord_roles_and_confirmation_with_simulated_http(monkeypat
         await view.decide(click, True)
         state.http.ban.assert_awaited_once()
         assert state.http.ban.await_args.args == (120, 11, 0)
-        assert "confirmé" in click.followup.send.await_args.args[0]
+        assert "confirmé" in click.edit_original_response.await_args.kwargs["content"]
+        click.followup.send.assert_not_awaited()
 
 
 def access(*changes, role_name="Bleu", channel=""):

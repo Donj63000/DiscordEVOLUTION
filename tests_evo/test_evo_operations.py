@@ -146,8 +146,8 @@ async def test_private_memory_not_available_to_a_public_turn():
     "Quoi de neuf en ce moment ?", "Quoi de neuf ces 3 derniers jours ?",
     "Résume les derniers messages du didi", "J’ai raté quoi hier ?", "Fais le récap des derniers jours",
 ])
-def test_private_recaps(question):
-    assert recap_request(question) and private_by_default(context(), question)
+def test_recaps_remain_in_the_conversation_unless_privacy_is_requested(question):
+    assert recap_request(question) and not private_by_default(context(), question)
 
 
 @pytest.mark.asyncio
@@ -302,7 +302,7 @@ async def test_chat_confirmation_never_calls_model_twice(agent, monkeypatch, via
 
 
 @pytest.mark.asyncio
-async def test_staff_natural_chat_previews_multiple_steps_and_confirms_only_in_bound_dm(ctx, monkeypatch):
+async def test_staff_natural_chat_previews_and_confirms_in_the_origin_channel(ctx, monkeypatch):
     monkeypatch.setenv("EVO_ENABLED", "1")
     ctx.bot.ensure_evo_leadership = AsyncMock()
     ctx.bot.user = ctx.guild.me
@@ -315,26 +315,33 @@ async def test_staff_natural_chat_previews_multiple_steps_and_confirms_only_in_b
              function("admin_role", {"action": "creer", "role": "Raid", "valeur": ""}, "role")]
     cog.agent, transport = engine(ctx.config, cog.budget, response(calls))
     ctx.guild.create_voice_channel = AsyncMock()
-    preview = NS(channel=NS(id=908), id=987, edit=AsyncMock())
+    preview = NS(channel=ctx.channel, id=987, edit=AsyncMock())
     ctx.member.send.return_value = preview
     request = NS(id=906, reference=None, author=ctx.member, guild=ctx.guild, channel=ctx.channel, webhook_id=None,
-                 reply=AsyncMock(), content="Evo, crée un vocal Groupe et un rôle Raid")
+                 reply=AsyncMock(return_value=preview), content="Evo, crée un vocal Groupe et un rôle Raid")
     try:
         await cog.on_message(request)
-        request.reply.assert_not_awaited()
-        assert "Raid" in ctx.member.send.await_args.args[0] and "Groupe" in ctx.member.send.await_args.args[0]
+        request.reply.assert_awaited_once()
+        ctx.member.send.assert_not_awaited()
+        assert "Raid" in request.reply.await_args.args[0] and "Groupe" in request.reply.await_args.args[0]
         reply = NS(id=988, reference=NS(message_id=555), author=ctx.member, guild=None, channel=preview.channel,
-                   webhook_id=None, content="Je confirme")
+                   webhook_id=None, content="Je confirme", reply=AsyncMock())
         await cog.on_message(reply)
         ctx.guild.create_role.assert_not_awaited()
         ctx.guild.create_voice_channel.assert_not_awaited()
         reply.reference.message_id = preview.id
+        await cog.on_message(reply)
+        ctx.guild.create_role.assert_not_awaited()
+        ctx.guild.create_voice_channel.assert_not_awaited()
+        reply.guild = ctx.guild
         await cog.on_message(reply)
         await cog.on_message(reply)
         assert len(transport.calls) == 1
         ctx.guild.create_voice_channel.assert_awaited_once()
         ctx.guild.create_role.assert_awaited_once()
         assert not cog._proposals
+        ctx.member.send.assert_not_awaited()
+        assert "confirmé" in preview.edit.await_args.kwargs["content"]
     finally:
         await cog.cog_unload()
 

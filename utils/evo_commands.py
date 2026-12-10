@@ -17,7 +17,7 @@ from utils.evo_intents import normalized_when, words
 from utils.evo_safety import clean, validate
 from utils.slash_catalog import format_arguments, validate_values
 from utils.slash_errors import SlashInputError
-from utils.slash_support import invoke_from_component, invoke_from_confirmation_message
+from utils.slash_support import PRIVATE_WORKFLOWS, invoke_from_component, invoke_from_confirmation_message
 
 
 _MEMBER = frozenset({
@@ -42,7 +42,7 @@ _RANGES = {"niveau": (1, 200), "niveau_min": (1, 200), "quantite": (1, 10000), "
 
 
 def _staff_access(ctx):
-    return ctx.ephemeral and is_staff(ctx)
+    return is_staff(ctx)
 
 
 def _routes(ctx):
@@ -252,6 +252,8 @@ def _discord_plan(ctx, routes, args):
 
     name = args["commande"]
     route = routes[name]
+    if route.target in PRIVATE_WORKFLOWS and not ctx.ephemeral:
+        raise EvoError("Cette commande demande une réponse privée. Utilise /evo prive:true pour la demander.")
     if len(args["options"]) > len(route.options):
         raise EvoError("Trop de paramètres pour cette commande.")
     supplied = {
@@ -355,6 +357,7 @@ async def execute_command(ctx, name, args):
         raise EvoError("Plan de commande invalide.")
     interaction = getattr(ctx, "interaction", None)
     source = getattr(ctx, "confirmation_message", None)
+    delivery = "en MP" if ctx.ephemeral and interaction is None else "en privé" if ctx.ephemeral else "dans cette conversation"
 
     async def revalidate():
         await ctx.ensure_access()
@@ -383,11 +386,14 @@ async def execute_command(ctx, name, args):
         values.update(_before_activity_write=guard, _creation_key=key, _membership_key=key,
                       _revision=args["etat"].get("revision"))
     if interaction is None:
-        result = await invoke_from_confirmation_message(ctx.bot, source, args["cible"], arguments, values=values)
+        result = await invoke_from_confirmation_message(
+            ctx.bot, source, args["cible"], arguments, values=values, private_response=ctx.ephemeral,
+        )
     else:
         result = await invoke_from_component(
             ctx.bot, interaction, args["cible"], arguments, values=values, defer_response=False,
             include_actor_mention=False, followup_only=True,
+            private_response=ctx.ephemeral,
         )
     delivery_failed = getattr(result, "delivery_failed", False)
     if getattr(result, "activity_committed", False):
@@ -395,11 +401,12 @@ async def execute_command(ctx, name, args):
         if result.command_failed:
             message += " Vérifie la publication et les notifications avant toute autre action."
         if delivery_failed:
-            message += " Envoi du reçu en MP impossible. Vérifie le calendrier."
+            message += f" Envoi du reçu {delivery} impossible. Vérifie le calendrier."
         return {"action_effectuee": True, "message": message}
     if delivery_failed:
-        raise EvoError("Impossible de transmettre le résultat en MP. Vérifie l’état de la commande avant de réessayer.")
+        raise EvoError(f"Impossible de transmettre le résultat {delivery}. Vérifie l’état de la commande avant de réessayer.")
     if result is None or result.command_failed or name == "commande_sortie":
         raise EvoError("La commande n’a pas confirmé le résultat. Consulte son retour avant de réessayer.")
+    destination = "sa réponse privée" if ctx.ephemeral else "sa réponse dans cette conversation"
     return {"commande_executee": True,
-            "message": f"Commande /{args['parametres']['commande']} transmise. Consulte sa réponse privée."}
+            "message": f"Commande /{args['parametres']['commande']} transmise. Consulte {destination}."}

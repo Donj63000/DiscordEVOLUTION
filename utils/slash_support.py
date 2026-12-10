@@ -297,10 +297,8 @@ async def _invoke_checked_context(bot, command, ctx):
 
 
 class ComponentContext(SlashContext):
-    """Répond en privé sans notifier les membres, les rôles ni tout le serveur."""
-
     async def send(self, content=None, **kwargs):
-        kwargs["ephemeral"] = True
+        kwargs["ephemeral"] = self.private_response or kwargs.pop("ephemeral", False)
         kwargs["allowed_mentions"] = discord.AllowedMentions.none()
         return await super().send(content, **kwargs)
 
@@ -308,7 +306,7 @@ class ComponentContext(SlashContext):
 async def invoke_from_component(
     bot: commands.Bot, interaction: discord.Interaction, target: str, arguments: str,
     *, values: dict[str, object] | None = None, defer_response: bool = True,
-    include_actor_mention: bool = True, followup_only: bool = False,
+    include_actor_mention: bool = True, followup_only: bool = False, private_response: bool = True,
 ) -> SlashContext | None:
     """Exécute la commande avec les droits du membre qui clique, jamais ceux du bot."""
     reason = unavailable_reason(target)
@@ -328,6 +326,7 @@ async def invoke_from_component(
     return await _invoke_confirmed(
         bot, command, interaction.message, interaction.user, arguments, values,
         interaction=interaction, include_actor_mention=include_actor_mention, followup_only=followup_only,
+        private_response=private_response,
     )
 
 
@@ -338,21 +337,25 @@ class TextConfirmationContext(SlashContext):
         self.response_count += 1
         if self.delivery_failed:
             return None
-        for key in ("ephemeral", "reference", "mention_author"):
+        private = kwargs.pop("ephemeral", False) or self.private_response
+        for key in ("reference", "mention_author"):
             kwargs.pop(key, None)
         kwargs["allowed_mentions"] = discord.AllowedMentions.none()
         try:
             async with asyncio.timeout(10):
-                return await self.author.send(content, **kwargs)
+                if private:
+                    return await self.author.send(content, **kwargs)
+                source = getattr(self, "confirmation_source", self.message)
+                return await source.reply(content, mention_author=False, **kwargs)
         except (discord.HTTPException, TimeoutError) as exc:
             self.delivery_failed = True
-            log.warning("Private command receipt failed command=%s type=%s", self.command, type(exc).__name__)
+            log.warning("Confirmed command receipt failed command=%s type=%s", self.command, type(exc).__name__)
             return None
 
 
 async def invoke_from_confirmation_message(
     bot: commands.Bot, source: discord.Message, target: str, arguments: str,
-    *, values: dict[str, object] | None = None,
+    *, values: dict[str, object] | None = None, private_response: bool = True,
 ) -> TextConfirmationContext | None:
     command = bot.get_command(target)
     if (command is None or unavailable_reason(target) or source.guild is None
@@ -361,11 +364,12 @@ async def invoke_from_confirmation_message(
     actor = source.guild.get_member(source.author.id)
     if actor is None or actor.bot:
         return None
-    return await _invoke_confirmed(bot, command, source, actor, arguments, values)
+    return await _invoke_confirmed(bot, command, source, actor, arguments, values,
+                                   private_response=private_response)
 
 
 async def _invoke_confirmed(bot, command, source, actor, arguments, values, *, interaction=None,
-                            include_actor_mention=False, followup_only=False):
+                            include_actor_mention=False, followup_only=False, private_response: bool = True):
     message = copy.copy(source)
     message.author = actor
     message.content = f"/{command.qualified_name} {arguments}"
@@ -380,7 +384,8 @@ async def _invoke_confirmed(bot, command, source, actor, arguments, values, *, i
         interaction=interaction, prefix="/", command=command,
         invoked_with=command.name, invoked_parents=[p.name for p in reversed(command.parents)],
     )
-    ctx.private_response = True
+    ctx.private_response = private_response
+    ctx.confirmation_source = source
     ctx.followup_only = followup_only
     ctx.slash_values = dict(values or {})
     log.debug("Confirmed command target=%s guild_id=%s user_id=%s",

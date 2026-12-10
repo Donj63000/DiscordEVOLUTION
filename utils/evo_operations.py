@@ -20,7 +20,8 @@ from utils.evo_digest import digest_channels, digest_valid, guild_digest, read_d
 from utils.evo_discord_info import native_reads_valid
 from utils.evo_discord_reading import NATIVE_READS, native_question
 from utils.evo_messages import utf16_length
-from utils.evo_routing import is_writing_request
+from utils.evo_routing import is_writing_request, publication_target
+from utils.evo_publication import PUBLICATION_TOOL, execute_publication, prepare_publication
 from utils.evo_safety import clean, json_text, output_text, parse_arguments
 from utils.evo_tools import number, text, tool
 
@@ -81,6 +82,8 @@ def simple_digest(question):
 
 
 def discord_task(question):
+    if publication_target(question) is not None:
+        return True
     key = search_key(question)
     if re.search(r"\b(?:supprime|efface|retire|epingle|desepingle)\b.*\bmessage\b", key):
         return bool(re.search(r"discord\.com/channels/|\b\d{15,20}\b", question))
@@ -93,7 +96,7 @@ def discord_task(question):
 
 
 def private_by_default(ctx, question):
-    return recap_request(question) or is_staff(ctx)
+    return False
 
 
 def history_plan(question, cursor=None):
@@ -208,6 +211,7 @@ def digest_answer(ctx, result, rendered):
 class Proposal:
     steps: tuple[tuple[str, str], ...]
     preview: str
+    body: str = ""
 
 
 async def prepare_proposal(ctx, calls, offered):
@@ -215,16 +219,21 @@ async def prepare_proposal(ctx, calls, offered):
         raise EvoError("Précise au maximum trois actions administratives ou une commande à la fois.")
     if len(calls) > 1 and not all(call["name"].startswith("admin_") for call in calls):
         raise EvoError("Demande une commande à la fois. Aucune action effectuée.")
-    steps, previews = [], []
+    steps, previews, body = [], [], ""
     for call in calls:
         name = call["name"]
-        if name not in offered or not name.startswith(("admin_", "commande_")):
+        if name not in offered or not (name.startswith(("admin_", "commande_")) or name == PUBLICATION_TOOL["name"]):
             raise EvoError("Opération indisponible pour ce membre ou dans ce salon.")
         await ctx.ensure_access()
-        args = parse_arguments(call["arguments"], offered[name]["parameters"])
-        if name.startswith("admin_"):
-            if not ctx.ephemeral or not is_staff(ctx):
-                raise EvoError("Administration réservée au Staff via /evo en privé.")
+        args = parse_arguments(call["arguments"], offered[name]["parameters"],
+                               max_bytes=40000 if name == PUBLICATION_TOOL["name"] else 4096)
+        if name == PUBLICATION_TOOL["name"]:
+            preview, canonical = await prepare_publication(ctx, args)
+            if canonical.get("apercu_fichier"):
+                body = canonical["texte"]
+        elif name.startswith("admin_"):
+            if not is_staff(ctx):
+                raise EvoError("Administration réservée au Staff autorisé.")
             preview, canonical = await prepare_admin(ctx, name, args)
         else:
             preview, canonical = await prepare_command(ctx, name, args)
@@ -240,7 +249,7 @@ async def prepare_proposal(ctx, calls, offered):
                + "\nValable deux minutes. Rien n’a encore été exécuté. " + prompt)
     if utf16_length(preview) > 1850 or clean(preview, 2000) != preview:
         raise EvoError("Aperçu trop long ou contenant des caractères sensibles. Simplifie ta demande.")
-    ctx.proposal = Proposal(tuple(steps), preview)
+    ctx.proposal = Proposal(tuple(steps), preview, body)
     return preview
 
 
@@ -306,16 +315,7 @@ class Approval(discord.ui.View):
                                 allowed_mentions=NO_MENTIONS)
         source = message if message.guild is not None else self.ctx.origin_message
         summary = await self.execute(None, source)
-        if self.ctx.ephemeral:
-            await self.message.edit(content=summary, view=None, allowed_mentions=NO_MENTIONS)
-        else:
-            await self.message.edit(content="Traitement terminé. Consulte tes messages privés.", view=None,
-                                    allowed_mentions=NO_MENTIONS)
-            try:
-                await self.ctx.member.send(summary, allowed_mentions=NO_MENTIONS, suppress_embeds=True)
-            except discord.HTTPException:
-                await self.message.edit(content="Compte rendu privé indisponible. Vérifie le résultat avant de réessayer.",
-                                        view=None, allowed_mentions=NO_MENTIONS)
+        await self.message.edit(content=summary, view=None, allowed_mentions=NO_MENTIONS)
         return True
 
     async def slash_decision(self, interaction, approve):
@@ -323,7 +323,7 @@ class Approval(discord.ui.View):
                 or interaction.channel_id != self.ctx.channel.id):
             return False
         self._claim()
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(ephemeral=self.ctx.ephemeral, thinking=True)
         if not approve:
             summary = "Proposition annulée. Aucune action effectuée."
         else:
@@ -337,7 +337,7 @@ class Approval(discord.ui.View):
                 summary = await self.execute(current)
         await interaction.edit_original_response(content=summary, allowed_mentions=NO_MENTIONS)
         try:
-            await self.message.edit(content="Proposition traitée en privé.", view=None, allowed_mentions=NO_MENTIONS)
+            await self.message.edit(content=summary, view=None, allowed_mentions=NO_MENTIONS)
         except discord.DiscordException:
             log.debug("evo closed confirmation message unavailable")
         return True
@@ -357,16 +357,10 @@ class Approval(discord.ui.View):
                                                  view=None, allowed_mentions=NO_MENTIONS)
         summary = (await self.execute(None, self.ctx.origin_message) if self.direct
                    else await self.execute(interaction))
-        if self.direct:
-            await interaction.edit_original_response(content=summary, view=None, allowed_mentions=NO_MENTIONS)
-            return
-        await interaction.followup.send(summary, ephemeral=True, allowed_mentions=NO_MENTIONS,
-                                        suppress_embeds=True, wait=True)
-        await interaction.edit_original_response(content="Traitement terminé. Compte rendu envoyé en privé.",
-                                                 view=None, allowed_mentions=NO_MENTIONS)
+        await interaction.edit_original_response(content=summary, view=None, allowed_mentions=NO_MENTIONS)
 
     async def execute(self, interaction, confirmation_message=None):
-        receipts = []
+        receipts, sources = [], set()
         for index, (name, encoded) in enumerate(self.plan.steps, 1):
             try:
                 async with asyncio.timeout(90):
@@ -386,9 +380,25 @@ class Approval(discord.ui.View):
                     fresh.interaction = interaction
                     fresh.origin_message = self.ctx.origin_message
                     fresh.confirmation_message = confirmation_message
+                    fresh.publication_target = getattr(self.ctx, "publication_target", "")
+                    if name == PUBLICATION_TOOL["name"] and self.ctx.before_publish:
+                        access = fresh.ensure_access
+                        guard = self.ctx.before_publish
+
+                        async def checked_access():
+                            await access()
+                            guard()
+
+                        fresh.ensure_access = checked_access
                     await fresh.ensure_access()
-                    if name.startswith("admin_"):
-                        if not fresh.ephemeral or not is_staff(fresh):
+                    if name == PUBLICATION_TOOL["name"]:
+                        result = await execute_publication(fresh, json.loads(encoded))
+                        for url in result.get("sources", ()):
+                            validated = fresh.source(url)
+                            if validated:
+                                sources.add(validated)
+                    elif name.startswith("admin_"):
+                        if not is_staff(fresh):
                             raise EvoError("Les permissions du Staff ne sont plus confirmées.")
                         result = await execute_admin(fresh, name, json.loads(encoded))
                     else:
@@ -396,7 +406,7 @@ class Approval(discord.ui.View):
                     detail = result.get("message") or result.get("detail")
                     if not detail:
                         raise EvoError("Aucun reçu disponible. Vérifie le résultat avant de recommencer.")
-                    receipts.append(f"{index}. {clean(detail, 450)}")
+                    receipts.append(f"{index}. {clean(detail, 1400 if name == PUBLICATION_TOOL['name'] else 450)}")
                     log.info("evo confirmation guild=%s actor=%s trigger=%s tool=%s step=%s",
                              self.key[0], self.key[1], fresh.trigger_id, name, index)
                     if result.get("action_effectuee") is False:
@@ -411,7 +421,7 @@ class Approval(discord.ui.View):
                 break
         if len(receipts) < len(self.plan.steps):
             receipts.append("Étapes suivantes non lancées.")
-        return output_text("\n".join(receipts), set(), 1800)
+        return output_text("\n".join(receipts), sources, 1800)
 
     @discord.ui.button(label="Confirmer", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
