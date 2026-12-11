@@ -4,6 +4,7 @@ import copy
 from types import SimpleNamespace
 import unittest
 
+
 from tests_evo.budget_helpers import create_budget, FakeMessage, make_store
 from tests_evo.helpers import config
 from utils.evo_budget import Budget
@@ -59,6 +60,69 @@ class ConsoleBudgetStoreTests(unittest.IsolatedAsyncioTestCase):
         forged.author = SimpleNamespace(id=1234)
         store.bot.console.messages.append(forged)
         self.assertIsNone(await store.load())
+
+    async def test_old_duplicate_is_rejected_even_with_a_pinned_snapshot(self):
+        original = self.console.messages[0]
+        duplicate = FakeMessage(self.console, 500, original.content, original.attachments)
+        self.console.messages.append(duplicate)
+        for index in range(205):
+            self.console.messages.append(FakeMessage(self.console, 1000 + index, "autre message"))
+        self.assertFalse(duplicate.deleted)
+        self.assertFalse(original.deleted)
+        store = ConsoleBudgetStore(self.store.bot, 1)
+        with self.assertRaisesRegex(EvoError, "Plusieurs registres"):
+            await store.load()
+
+    async def test_warm_scan_rechecks_new_history_after_a_partial_page(self):
+        cursor = self.console.messages[0].id
+        original_history = self.console.history
+        starts = []
+
+        async def broken_history(**options):
+            starts.append(options["after"].id)
+            yield FakeMessage(self.console, 900, "message ordinaire")
+            raise OSError("historique interrompu")
+
+        self.console.history = broken_history
+        with self.assertRaises(EvoError):
+            await self.store.load()
+        duplicate = FakeMessage(self.console, 700, self.console.messages[0].content)
+        self.console.messages.append(duplicate)
+        for index in range(250):
+            self.console.messages.append(FakeMessage(self.console, 1000 + index, "ordinaire"))
+
+        async def restored_history(**options):
+            starts.append(options["after"].id)
+            async for message in original_history(**options):
+                yield message
+
+        self.console.history = restored_history
+        with self.assertRaisesRegex(EvoError, "Plusieurs registres"):
+            await self.store.load()
+        self.assertEqual(starts, [cursor, cursor])
+
+    async def test_reconnect_rechecks_an_older_message_modified_offline(self):
+        ordinary = FakeMessage(self.console, 300, "message ordinaire")
+        self.console.messages.append(ordinary)
+        await self.store.load()
+        ordinary.content = self.console.messages[0].content
+        self.budget.invalidate(reset_history=True)
+        with self.assertRaisesRegex(EvoError, "Plusieurs registres"):
+            await self.budget.check_ready()
+
+    async def test_editing_an_older_bot_message_into_a_register_invalidates_the_cursor(self):
+        from evo import EvoCog
+
+        cog = EvoCog(self.store.bot)
+        cog.budget = self.budget
+        ordinary = FakeMessage(self.console, 300, "message ordinaire")
+        self.console.messages.append(ordinary)
+        await self.store.load()
+        ordinary.content = self.console.messages[0].content
+        payload = SimpleNamespace(channel_id=self.console.id, message_id=ordinary.id, data={"content": ordinary.content})
+        await cog.on_raw_message_edit(payload)
+        with self.assertRaisesRegex(EvoError, "Plusieurs registres"):
+            await self.budget.check_ready()
 
     async def test_damaged_latest_snapshot_does_not_become_empty_budget(self):
         self.console.messages[0].content = MARKER + " damaged"

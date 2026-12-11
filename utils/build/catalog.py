@@ -30,16 +30,20 @@ for weapon in ("arc", "arbalete", "arme magique", "baguette", "baton", "dague", 
 
 
 def freeze_catalog(items, sets=(), *, generated_at="", source_hash=None, diagnostics=(), audit=None):
-    body = dict(schema_version=2 if audit is not None else 1, generated_at=generated_at, source_hash=source_hash or digest([i.model_dump(mode="json") for i in items]),
-                normalizer="evolution-build-1.1", items=[i.model_dump(mode="json") for i in sorted(items, key=lambda i: i.ref)],
-                sets=[s.model_dump(mode="json") for s in sorted(sets, key=lambda s: s.ref)], diagnostics=list(diagnostics))
+    items = tuple(items)
+    body = dict(schema_version=2 if audit is not None else 1, generated_at=generated_at, source_hash=source_hash or digest(items),
+                normalizer="evolution-build-1.1", items=tuple(sorted(items, key=lambda i: i.ref)),
+                sets=tuple(sorted(sets, key=lambda s: s.ref)), diagnostics=tuple(diagnostics))
     if audit is not None:
-        body["audit"] = [issue.model_dump(mode="json") for issue in audit]
-    return Catalog(id=digest(body), **body)
+        body["audit"] = tuple(audit)
+    validated = Catalog(id="0" * 64, **body)
+    fields = validated.snapshot_fields()
+    fields.pop("id")
+    return Catalog(id=digest(fields), **fields)
 
 
 def verify_snapshot(catalog):
-    body = catalog.model_dump(mode="json")
+    body = catalog.snapshot_fields()
     identifier = body.pop("id")
     if digest(body) != identifier:
         raise BuildError("Empreinte du catalogue incohérente.")

@@ -5,6 +5,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock
 
+
 from tests_evo.helpers import config, context, Transport, answer, response, function
 from tests_evo.budget_helpers import create_budget
 from utils.evo_agent import EvoAgent, MeteredModel, OpenAITransport, ProviderError, Sessions
@@ -199,6 +200,39 @@ class MeteredRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "max_output_tokens": self.config.output_limit("writer"),
             "input": [{"role": "user", "content": "Question de test"}], "tools": [],
         }
+
+    async def test_access_revocation_before_submission_releases_text_budget(self):
+        transport = Transport()
+        model = MeteredModel(self.config, self.budget, transport)
+        guard = AsyncMock(side_effect=[None, EvoError("Accès révoqué")])
+        with self.assertRaisesRegex(EvoError, "Accès révoqué"):
+            await model.generate(self.payload(), "guard", "member", self.config.request_nano, guard=guard)
+        self.assertEqual(len(transport.count_calls), 1)
+        self.assertEqual(transport.calls, [])
+        self.budget.invalidate()
+        status = await self.budget.status()
+        self.assertEqual((status["used_nano"], status["pending_nano"], status["calls"]), (0, 0, 0))
+
+    async def test_cancelled_guard_before_submission_releases_text_budget(self):
+        transport = Transport()
+        model = MeteredModel(self.config, self.budget, transport)
+        guard = AsyncMock(side_effect=[None, asyncio.CancelledError()])
+        with self.assertRaises(asyncio.CancelledError):
+            await model.generate(self.payload(), "cancel", "member", self.config.request_nano, guard=guard)
+        self.assertEqual(transport.calls, [])
+        self.budget.invalidate()
+        status = await self.budget.status()
+        self.assertEqual((status["used_nano"], status["pending_nano"], status["calls"]), (0, 0, 0))
+
+    async def test_cancellation_during_readiness_rechecks_leadership_before_refund(self):
+        transport = Transport()
+        model = MeteredModel(self.config, self.budget, transport)
+        self.budget.check_ready = AsyncMock(side_effect=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            await model.generate(self.payload(), "cancel-ready", "member", self.config.request_nano)
+        self.budget.invalidate()
+        self.assertEqual((await self.budget.status())["calls"], 0)
+        self.assertFalse(transport.calls)
 
     async def assert_error_requires_console_restore(self, first_response, error_type):
         transport = Transport([first_response, answer("Réponse suivante.")])

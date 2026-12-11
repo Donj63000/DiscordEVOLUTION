@@ -10,7 +10,6 @@ import re
 import discord
 
 from utils.console_json_store import ConsoleJSONSnapshotStore
-from utils.discord_history import fetch_channel_history
 from utils.evo_config import EvoError, resolve_console_channel
 
 log = logging.getLogger(__name__)
@@ -25,6 +24,8 @@ class ConsoleBudgetStore(ConsoleJSONSnapshotStore):
         self.guild_id = guild_id
         self.message = None
         self.channel_id = None
+        self._verified_through = None
+        self._scan_generation = 0
         pending = getattr(bot, "_evo_budget_safety", None)
         if pending is None:
             pending = {}
@@ -33,6 +34,11 @@ class ConsoleBudgetStore(ConsoleJSONSnapshotStore):
 
     async def check_ready(self):
         await self.bot.ensure_evo_leadership()
+
+    def reset_history(self):
+        """Je revérifie tout le salon après une interruption ou une modification ancienne."""
+        self._verified_through = None
+        self._scan_generation += 1
 
     def _channel(self):
         guild = self.bot.get_guild(self.guild_id)
@@ -83,6 +89,7 @@ class ConsoleBudgetStore(ConsoleJSONSnapshotStore):
         await self.check_ready()
         channel = self._channel()
         try:
+            generation = self._scan_generation
             candidates = {}
             if self.message is not None:
                 try:
@@ -93,23 +100,27 @@ class ConsoleBudgetStore(ConsoleJSONSnapshotStore):
                     raise EvoError("Le message du registre budget a été remplacé.")
                 candidates[current.id] = current
             pins = await channel.pins()
-            recent = await fetch_channel_history(
-                channel, limit=200, reason="evo.budget.restore", raise_errors=True,
-            )
-            for message in [*pins, *recent]:
+            for message in pins:
                 if self._matches(message):
                     candidates[message.id] = message
-            if not candidates:
-                async for message in channel.history(limit=None):
-                    if self._matches(message):
-                        candidates[message.id] = message
+            watermark = self._verified_through or 0
+            after = discord.Object(id=watermark) if watermark else None
+            async for message in channel.history(limit=None, after=after, oldest_first=True):
+                watermark = max(watermark, message.id)
+                if self._matches(message):
+                    candidates[message.id] = message
+                    if len(candidates) > 1:
+                        break
             if len(candidates) > 1:
                 raise EvoError("Plusieurs registres budget existent dans #console : contrôle Staff requis.")
-            if not candidates:
-                return None
-            message = next(iter(candidates.values()))
-            payload = await self._read_payload(message)
+            message = next(iter(candidates.values()), None)
+            payload = await self._read_payload(message) if message is not None else None
             await self.check_ready()
+            if self._scan_generation != generation:
+                raise EvoError("La lecture du registre a été interrompue : relecture nécessaire.")
+            self._verified_through = watermark
+            if message is None:
+                return None
             self.message = message
             log.debug("evo budget snapshot read guild_id=%s channel_id=%s message_id=%s revision=%s",
                       self.guild_id, channel.id, message.id, payload["revision"])

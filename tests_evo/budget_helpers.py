@@ -93,12 +93,12 @@ class FakeConsole:
                 return message
         raise missing_message()
 
-    async def history(self, *, limit=None, before=None, **kwargs):
+    async def history(self, *, limit=None, before=None, after=None, oldest_first=False):
         if self.read_error:
             raise self.read_error
         messages = [
-            message for message in reversed(self.messages)
-            if before is None or message.id < before.id
+            message for message in sorted(self.messages, key=lambda msg: msg.id, reverse=not oldest_first)
+            if (before is None or message.id < before.id) and (after is None or message.id > after.id)
         ]
         for message in messages if limit is None else messages[:limit]:
             yield message

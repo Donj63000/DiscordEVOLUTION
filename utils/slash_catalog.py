@@ -144,8 +144,8 @@ PARAMETERS = {
     "user_message": ("message", "Ta question ou les informations à transmettre à l’IA."),
     "query": ("recherche", "Titre, lien YouTube ou lien de playlist."),
     "url": ("lien", "Adresse du site à vérifier, par exemple https://exemple.fr."),
-    "message_id": ("message", "Identifiant du message du sondage à clôturer."),
-    "announce_id": ("identifiant", "Identifiant de l’annonce programmée à annuler."),
+    "message_id": ("message", "Identifiant du message Discord concerné."),
+    "announce_id": ("identifiant", "Identifiant de l’annonce programmée."),
     "etat": ("etat", "Statut des percepteurs ; vide pour consulter."),
     "quick": ("texte", "Texte ou consignes pour préparer l’annonce."),
 }

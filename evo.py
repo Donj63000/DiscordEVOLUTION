@@ -15,7 +15,7 @@ from discord.ext import commands
 from utils.command_policy import enabled_flag
 from utils.evo_agent import EvoAgent, MeteredModel
 from utils.evo_budget import Budget
-from utils.evo_budget_store import ConsoleBudgetStore
+from utils.evo_budget_store import ConsoleBudgetStore, MARKER as BUDGET_MARKER
 from utils.evo_config import EvoConfig, EvoError, NANO
 from utils.evo_messages import split_messages
 from utils.evo_operations import Approval, check_sources, confirmation_choice, prepare_image_only, private_by_default
@@ -466,7 +466,10 @@ class EvoCog(commands.Cog):
 
                     async def image_handler(*, prompt, mode, format, fond_transparent):
                         if media:
-                            await prepare_media(prompt)
+                            prepare = getattr(ctx, "prepare_media", None)
+                            if not callable(prepare):
+                                raise EvoError("La préparation de l’affiche est indisponible.")
+                            await prepare(prompt)
                             return "Affiche disponible pour l'aperçu à confirmer."
                         images = await self._images_ready()
                         if not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
@@ -843,6 +846,19 @@ class EvoCog(commands.Cog):
             content = "État indisponible. Les appels payants restent soumis au compteur durable."
         await interaction.edit_original_response(content=output_text(content, set()), allowed_mentions=NO_MENTIONS)
 
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload):
+        """Je vérifie à nouveau les anciens messages modifiés en registre dans la console."""
+        if self.budget is None or not (payload.data.get("content") or "").startswith(BUDGET_MARKER):
+            return
+        store = self.budget.store
+        author = payload.data.get("author", {}).get("id")
+        if author is not None and str(author) != str(self.bot.user.id):
+            return
+        if payload.channel_id == store.channel_id and payload.message_id != getattr(store.message, "id", None):
+            log.debug("evo budget history changed channel_id=%s message_id=%s", payload.channel_id, payload.message_id)
+            self.budget.invalidate(reset_history=True)
+
     async def suspend(self):
         """J'arrête les demandes avant de relire le registre avec le prochain leader."""
         self._state_version += 1
@@ -850,7 +866,7 @@ class EvoCog(commands.Cog):
         agent, self.agent = self.agent, None
         budget = self.budget
         if budget:
-            budget.invalidate()
+            budget.invalidate(reset_history=True)
         self._last_messages.clear()
         self._image_sessions.clear()
         self._media_followups.clear()

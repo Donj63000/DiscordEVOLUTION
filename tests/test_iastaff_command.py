@@ -80,6 +80,48 @@ async def test_iastaff_forwards_regular_message(iastaff_cog):
 
 
 @pytest.mark.asyncio
+async def test_iastaff_forwards_a_french_sentence_starting_with_confirme(iastaff_cog):
+    ctx = FakeContext()
+    iastaff_cog.handle_staff_message = AsyncMock()
+    iastaff_cog._confirm_pending_action = AsyncMock(return_value="Confirmation enregistrée")
+    phrase = "Confirme le nombre de sorties"
+
+    await IAStaff.iastaff_cmd(iastaff_cog, ctx, message=phrase)
+
+    iastaff_cog.handle_staff_message.assert_awaited_once_with(ctx.channel, ctx.author, phrase, ctx=ctx)
+    iastaff_cog._confirm_pending_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_iastaff_confirm_accepts_the_nonce_and_prompts_when_missing(iastaff_cog):
+    ctx = FakeContext()
+    iastaff_cog._confirm_pending_action = AsyncMock(return_value="Confirmation enregistrée")
+
+    await IAStaff.iastaff_cmd(iastaff_cog, ctx, message="CONFIRM  abcd")
+    await IAStaff.iastaff_cmd(iastaff_cog, ctx, message="confirm")
+
+    iastaff_cog._confirm_pending_action.assert_awaited_once_with(ctx, "abcd")
+    assert ctx.replies[0] == "Confirmation enregistrée"
+    assert "nonce" in ctx.replies[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel_count", [0, 1, 2])
+async def test_morning_generation_only_when_a_destination_exists(iastaff_cog, monkeypatch, channel_count):
+    channels = [SimpleNamespace(send=AsyncMock()) for _ in range(channel_count)]
+    monkeypatch.setattr(iastaff_cog, "_resolve_morning_channels", lambda: channels)
+    generate = AsyncMock(return_value="Bonjour !")
+    monkeypatch.setattr(iastaff_cog, "_generate_morning_message", generate)
+
+    await iastaff_cog.morning_greeting()
+
+    assert generate.await_count == int(bool(channel_count))
+    for channel in channels:
+        channel.send.assert_awaited_once()
+        assert channel.send.await_args.args == ("Bonjour !",)
+
+
+@pytest.mark.asyncio
 async def test_send_long_reply_sanitizes_mentions(monkeypatch, iastaff_cog):
     allowed_mentions = object()
 

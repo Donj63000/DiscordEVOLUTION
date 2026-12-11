@@ -70,7 +70,7 @@ class StatsStore:
             ),
         )
 
-    async def save(self, data: dict[str, Any]) -> bool:
+    async def save(self, data: dict[str, Any], *, force: bool = False) -> bool:
         if not isinstance(data, dict):
             log.warning("StatsStore.save ignoré : payload non-dict (%s).", type(data).__name__)
             return False
@@ -78,7 +78,7 @@ class StatsStore:
         digest = _json_digest(data)
         now = time.monotonic()
 
-        if self._etag == digest and (now - self._last_save) < self.min_interval:
+        if not force and self._etag == digest and (now - self._last_save) < self.min_interval:
             return True
 
         try:
@@ -98,10 +98,13 @@ class StatsStore:
 
     async def load(self) -> Optional[dict[str, Any]]:
         try:
-            message, payload = await self._store.load_latest(current_message_id=self._message_id)
+            channel = await self._store.resolve_channel()
+            if channel is None:
+                raise OSError(f"Salon #{self.channel_name} indisponible.")
+            message, payload = await self._store.load_latest(channel=channel, current_message_id=self._message_id)
         except Exception:
             log.exception("Impossible de charger les stats depuis #%s.", self.channel_name)
-            return None
+            raise
 
         if not isinstance(payload, dict):
             return None

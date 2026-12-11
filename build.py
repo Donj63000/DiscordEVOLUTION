@@ -75,8 +75,9 @@ class BuildCog(commands.Cog):
         while not self.closed:
             self.next_retry_at = 0.0
             self.startup_attempts = getattr(self, "startup_attempts", 0) + 1
-            await self.initialize()
+            await self.initialize(refresh_missing_only=True)
             if self.ready and self.catalogs.latest is not None:
+                log.info("build startup ready attempt=%s", self.startup_attempts)
                 return
             log.warning("build startup pending attempt=%s; retry in %ss",
                         self.startup_attempts, delay)
@@ -84,7 +85,7 @@ class BuildCog(commands.Cog):
             await asyncio.sleep(delay)
             delay = min(delay * 2, 300)
 
-    async def initialize(self, *, refresh_equipment=True):
+    async def initialize(self, *, refresh_equipment=True, refresh_missing_only=False):
         """Je restaure la console avant d'ouvrir les parcours des membres."""
         async with self.init_lock:
             if self.closed:
@@ -100,8 +101,10 @@ class BuildCog(commands.Cog):
                     await self.service.start()
                     self.ready = True
                 self.start_error = ""
-                if refresh_equipment:
+                if refresh_equipment and (not refresh_missing_only or self.catalogs.latest is None):
                     await self.catalogs.refresh()
+                elif refresh_equipment:
+                    log.debug("build startup uses restored catalog; source refresh remains explicit")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

@@ -195,19 +195,29 @@ class AvisFeedback(commands.Cog):
         if ctx.author.bot:
             return
 
+        author_id = ctx.author.id
+        already_active = author_id in self.active_sessions
+        if not already_active:
+            self.active_sessions.add(author_id)
         try:
-            await delete_invocation_message(ctx, delay=None)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
-
-        if ctx.author.id in self.active_sessions:
             try:
-                await ctx.author.send(
-                    "Je t'ai déjà ouvert une conversation privée. Termine-la depuis nos DM avant de recommencer."
-                )
+                await delete_invocation_message(ctx, delay=None)
             except discord.HTTPException:
                 pass
-            return
+            if already_active:
+                try:
+                    await ctx.author.send(
+                        "Je t'ai déjà ouvert une conversation privée. Termine-la depuis nos DM avant de recommencer."
+                    )
+                except discord.HTTPException:
+                    pass
+                return
+            await self._run_feedback(ctx)
+        finally:
+            if not already_active:
+                self.active_sessions.discard(author_id)
+
+    async def _run_feedback(self, ctx: commands.Context):
         dm_channel = await self._request_dm(ctx.author)
         if dm_channel is None:
             try:
@@ -247,38 +257,35 @@ class AvisFeedback(commands.Cog):
             pass
 
         await notify_private_workflow(ctx)
-        self.active_sessions.add(ctx.author.id)
-        try:
-            feedback_text = await self._collect_dm_feedback(ctx.author)
-            if not feedback_text:
-                return
-            staff_channel = self._resolve_staff_channel(ctx.guild)
-            if staff_channel is None:
-                log.error("Canal staff 'avis-joueurs' introuvable pour la guilde %s", ctx.guild and ctx.guild.id)
-                try:
-                    await ctx.author.send("Le canal staff pour recevoir ton avis est introuvable. Préviens un membre du staff.")
-                except discord.HTTPException:
-                    pass
-                return
-            token = self._generate_token()
-            embed = build_staff_embed(
-                feedback_text,
-                token,
-                ctx.guild.name if ctx.guild else "Serveur inconnu",
-                self._origin_label(ctx.channel),
-            )
+        feedback_text = await self._collect_dm_feedback(ctx.author)
+        if not feedback_text:
+            return
+        staff_channel = self._resolve_staff_channel(ctx.guild)
+        if staff_channel is None:
+            log.error("Canal staff 'avis-joueurs' introuvable pour la guilde %s", ctx.guild and ctx.guild.id)
             try:
-                await staff_channel.send(embed=embed)
-            except discord.HTTPException as exc:
-                log.error("Impossible d'envoyer l'avis anonyme au staff: %s", exc)
-                await ctx.author.send("Une erreur est survenue en transmettant ton avis. Préviens le staff.")
-                return
-            try:
-                await ctx.author.send(f"Merci ! Ton avis #{token} a été envoyé anonymement au staff.")
+                await ctx.author.send("Le canal staff pour recevoir ton avis est introuvable. Préviens un membre du staff.")
             except discord.HTTPException:
                 pass
-        finally:
-            self.active_sessions.discard(ctx.author.id)
+            return
+        token = self._generate_token()
+        embed = build_staff_embed(
+            feedback_text,
+            token,
+            ctx.guild.name if ctx.guild else "Serveur inconnu",
+            self._origin_label(ctx.channel),
+        )
+        try:
+            await staff_channel.send(embed=embed)
+        except discord.HTTPException as exc:
+            log.error("Impossible d'envoyer l'avis anonyme au staff: %s", exc)
+            await ctx.author.send("Une erreur est survenue en transmettant ton avis. Préviens le staff.")
+            return
+        try:
+            await ctx.author.send(f"Merci ! Ton avis #{token} a été envoyé anonymement au staff.")
+        except discord.HTTPException:
+            pass
+
 
 
 async def setup(bot: commands.Bot):

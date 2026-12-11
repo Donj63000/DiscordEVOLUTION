@@ -69,6 +69,8 @@ class SimulatorView(OwnerView):
         build, _, scenario = self.snapshot()
         await interaction.response.defer(ephemeral=True)
         current, _, catalog = await self.cog.service.inspect(self.actor, build.id)
+        if current.revision != build.revision:
+            raise BuildError("Le build a changé. Rouvre le simulateur pour sélectionner l'arme équipée.")
         instance = current.in_slot("arme")
         if instance is None:
             raise BuildError("Équipe une arme avant de simuler son attaque.")
@@ -120,10 +122,7 @@ class SimulatorView(OwnerView):
         rows = [row for row in await self.cog.repository.list(self.actor) if row.id != build.id]
         if not rows:
             raise BuildError("Crée un deuxième build pour comparer la même attaque et la même cible.")
-        view = OwnerView(self.cog, self.actor)
-        select = discord.ui.Select(placeholder="Deuxième build", options=[discord.SelectOption(label=b.name[:100], value=b.id) for b in rows[:25]])
-        async def chosen(i):
-            selected_id = select.values[0]
+        async def chosen(i, selected_id):
             await i.response.defer(ephemeral=True)
             left_build, left, _ = await self.cog.service.inspect(self.actor, build.id)
             if left_build.revision != build.revision:
@@ -141,8 +140,7 @@ class SimulatorView(OwnerView):
             summary = f"Écart de dégâts moyens : {delta:+.2f}." if delta is not None else "Écart non calculable : données incomplètes."
             await i.followup.send(f"Comparaison sur **la même attaque et la même cible**.\n{summary}", ephemeral=True,
                 file=discord.File(BytesIO(canonical(output).encode()), filename="comparaison-attaque.json"))
-        select.callback = chosen
-        view.add_item(select)
+        view = ComparisonPicker(self.cog, self.actor, rows, chosen)
         await self.cog.send_view(interaction, content="Choisis ton deuxième personnage.", view=view, ephemeral=True)
 
     @discord.ui.button(label="Optimiser cette attaque", row=2)
@@ -154,6 +152,42 @@ class SimulatorView(OwnerView):
         view = AdvancedOptimizerView(self.cog, self.actor, build,
             Constraints(objective="damage", attack=attack, scenario=scenario))
         await self.cog.send_view(interaction, content=view.content(), view=view, ephemeral=True)
+
+
+class ComparisonPicker(OwnerView):
+    def __init__(self, cog, actor, builds, choose):
+        super().__init__(cog, actor)
+        self.builds = builds
+        self.page = 0
+        self.selector = discord.ui.Select(placeholder="Deuxième build", row=0)
+
+        async def selected(interaction):
+            await choose(interaction, self.selector.values[0])
+
+        self.selector.callback = selected
+        self.add_item(self.selector)
+        self.fill_page()
+
+    def fill_page(self):
+        start = self.page * 25
+        self.selector.options = [
+            discord.SelectOption(label=b.name[:100], value=b.id) for b in self.builds[start:start + 25]
+        ]
+        self.previous.disabled = self.page == 0
+        self.next.disabled = start + 25 >= len(self.builds)
+
+    async def move(self, interaction, direction):
+        self.page = min(max(self.page + direction, 0), (len(self.builds) - 1) // 25)
+        self.fill_page()
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="Précédent", row=1)
+    async def previous(self, interaction, button):
+        await self.move(interaction, -1)
+
+    @discord.ui.button(label="Suivant", row=1)
+    async def next(self, interaction, button):
+        await self.move(interaction, 1)
 
 
 class SpellSearchModal(GuardedModal):

@@ -10,7 +10,7 @@ import discord
 
 from utils.activity_data import ActivityError, PARIS, apply_draft, change_roster, validate_draft
 from utils.channel_resolver import resolve_text_channel
-from utils.command_policy import retired_slash_reason, unavailable_reason
+from utils.command_policy import MANUAL_STAFF_COMMANDS, retired_slash_reason, unavailable_reason
 from utils.evo_admin import is_staff
 from utils.evo_config import EvoError, resolve_console_channel
 from utils.evo_intents import normalized_when, words
@@ -49,13 +49,15 @@ def _staff_access(ctx):
     return is_staff(ctx)
 
 
-def _routes(ctx):
+def _routes(ctx, *, include_manual=False):
     catalog = ctx.bot.get_cog("SlashCommandsCog")
     if catalog is None or len(ctx.bot.guilds) != 1 or ctx.bot.guilds[0].id != ctx.guild.id:
         return {}
     allowed = _MEMBER | _ACTIVITY_ROUTES
     if _staff_access(ctx):
         allowed |= _STAFF
+        if include_manual:
+            allowed |= MANUAL_STAFF_COMMANDS
     routes = {}
     for path, route in catalog.routes.items():
         name = " ".join(path)
@@ -128,7 +130,10 @@ def command_inventory(ctx, *, page=1, recherche=""):
     from utils.evo_native import native_commands
 
     query = words(recherche)
-    rows = {name: (route.description, "commande confirmée") for name, route in _routes(ctx).items()}
+    rows = {
+        name: (route.description, "commande manuelle du Staff" if name in MANUAL_STAFF_COMMANDS else "commande confirmée")
+        for name, route in _routes(ctx, include_manual=True).items()
+    }
     for name, cmd in native_commands(ctx).items():
         rows[name] = (cmd.description, "parcours Discord")
     catalog = ctx.bot.get_cog("SlashCommandsCog")
@@ -460,6 +465,8 @@ async def execute_command(ctx, name, args):
             values["_media_asset"] = ctx.media_asset
     async def invoke():
         private = ctx.ephemeral or args["cible"] in PRIVATE_FORMS
+        if args["cible"] == "annonce-cancel":
+            values["_evo_cancel_scheduled_only"] = True
         if interaction is None:
             return await invoke_from_confirmation_message(
                 ctx.bot, source, args["cible"], arguments, values=values, private_response=private,

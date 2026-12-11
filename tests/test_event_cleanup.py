@@ -3,6 +3,7 @@ import sys
 import types
 import asyncio
 import datetime
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
@@ -139,6 +140,7 @@ def test_restore_view_cleanup_on_restart():
     loop = asyncio.new_event_loop()
     bot = _Bot(guild, ann_chan, loop)
     cog = EventConversationCog(bot)
+    cog.store = types.SimpleNamespace(events={}, delete_event=AsyncMock())
 
     rec = {
         "channel_id": ann_chan.id,
@@ -146,7 +148,7 @@ def test_restore_view_cleanup_on_restart():
         "role_id": role.id,
         "event_id": 7,
         "event_channel_id": guild._channel.id,
-        "ends_at": (datetime.datetime.utcnow() - datetime.timedelta(minutes=1)).isoformat(),
+        "ends_at": (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=1)).isoformat(),
     }
 
     loop.run_until_complete(cog._restore_view(rec))
@@ -154,3 +156,4 @@ def test_restore_view_cleanup_on_restart():
 
     assert role.deleted
     assert guild._channel.deleted
+    loop.close()

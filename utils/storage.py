@@ -1,4 +1,7 @@
 import os
+import asyncio
+import io
+from contextlib import closing
 import json
 import logging
 from typing import Dict, Optional
@@ -8,7 +11,7 @@ from models import EventData
 import discord
 from discord.ext import commands
 from utils.channel_resolver import resolve_text_channel
-from utils.discord_history import fetch_channel_history
+from utils.console_store import check_history_access
 
 logger = logging.getLogger(__name__)
 STAFF_ROLE_NAME = os.getenv("IASTAFF_ROLE", os.getenv("STAFF_ROLE_NAME", "Staff"))
@@ -27,6 +30,11 @@ class EventStore:
         self.db = None
         self.events: Dict[str, EventData] = {}
         self.conversations: Dict[str, list] = {}
+        self.metadata: dict = {}
+        self._lock = asyncio.Lock()
+        self._snapshot = None
+        self._uncertain = False
+        self._loaded = False
         self._console_auto_create = (os.getenv("CONSOLE_AUTO_CREATE", "1") or "1").strip().lower() not in {
             "0",
             "false",
@@ -91,6 +99,8 @@ class EventStore:
         return None
 
     async def connect(self):
+        if self.db is not None:
+            return
         db_url = os.getenv("DATABASE_URL")
         if db_url:
             self.backend = "postgres"
@@ -106,6 +116,7 @@ class EventStore:
                 logger.info("EventStore connected to PostgreSQL.")
                 return
             except Exception as exc:
+                await self.close()
                 raise RuntimeError(f"PostgreSQL configured but unavailable: {exc}") from exc
         self.backend = "console"
         self.console_channel = await self._resolve_console_channel()
@@ -134,134 +145,172 @@ class EventStore:
             )
             """
         )
+        await self.db.execute(
+            "CREATE TABLE IF NOT EXISTS event_store_metadata (id TEXT PRIMARY KEY, data JSONB)"
+        )
+
+    async def close(self):
+        if self.db is not None:
+            pool, self.db = self.db, None
+            await pool.close()
 
     async def load(self):
-        if self.backend == "postgres" and self.db:
-            await self._load_db()
+        async with self._lock:
+            await self._reload()
+            return {"events": dict(self.events), "conversations": dict(self.conversations)}
+
+    async def _reload(self):
+        if self.backend == "postgres":
+            def decode(value):
+                return json.loads(value) if isinstance(value, str) else value
+
+            events = await self.db.fetch("SELECT id, data FROM events")
+            conversations = await self.db.fetch("SELECT id, data FROM conversations")
+            metadata = await self.db.fetch("SELECT id, data FROM event_store_metadata")
+            payload = {
+                "events": {r["id"]: decode(r["data"]) for r in events},
+                "conversations": {r["id"]: decode(r["data"]) for r in conversations},
+                "metadata": {r["id"]: decode(r["data"]) for r in metadata},
+            }
         else:
-            await self._load_console()
-        return {"events": self.events, "conversations": self.conversations}
+            payload = await self._read_console()
+        events = {str(key): EventData.from_dict(row) for key, row in payload["events"].items()}
+        conversations = payload["conversations"]
+        if not isinstance(conversations, dict) or any(
+            not isinstance(messages, list) for messages in conversations.values()
+        ):
+            raise ValueError("Format des conversations événementielles invalide.")
+        metadata = payload.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ValueError("Format des métadonnées événementielles invalide.")
+        self.events, self.conversations, self.metadata = events, conversations, metadata
+        self._uncertain = False
+        self._loaded = True
+        logger.debug("Reprise des événements : backend=%s total=%d", self.backend, len(events))
 
-    async def _load_db(self):
-        rows = await self.db.fetch("SELECT id, data FROM events")
-        self.events = {r["id"]: EventData.from_dict(dict(r["data"])) for r in rows}
-        rows = await self.db.fetch("SELECT id, data FROM conversations")
-        self.conversations = {r["id"]: dict(r["data"]) for r in rows}
-        logger.info("EventStore: data loaded from PostgreSQL.")
+    async def _channel(self):
+        if self.console_channel is None:
+            self.console_channel = await self._resolve_console_channel()
+        if self.console_channel is None:
+            raise RuntimeError("Salon #console indisponible pour les événements.")
+        return self.console_channel
 
-    async def _load_console(self):
-        self.events = {}
-        self.conversations = {}
-        channel = self.console_channel
-        if not channel:
-            channel = await self._resolve_console_channel()
-            self.console_channel = channel
-        if not channel:
-            return
-        limit = max(
-            int(os.getenv("EVENTSTORE_HISTORY_LIMIT", os.getenv("CONSOLE_HISTORY_LIMIT", "200"))),
-            0,
-        )
-        messages = await fetch_channel_history(channel, limit=limit, reason="event_store.load")
-        for msg in messages:
-            if msg.author == self.bot.user and self.MARKER in msg.content:
-                data = None
-                if msg.attachments:
-                    for att in msg.attachments:
-                        if att.filename.endswith(".json"):
-                            try:
-                                raw = await att.read()
-                                data = json.loads(raw.decode("utf-8"))
-                                break
-                            except Exception:
-                                pass
-                if data is None and "```json" in msg.content:
-                    try:
-                        start = msg.content.index("```json\n") + len("```json\n")
-                        end = msg.content.rindex("\n```")
-                        raw_json = msg.content[start:end]
-                        data = json.loads(raw_json)
-                    except Exception:
-                        pass
-                if data:
-                    raw_events = data.get("events", {})
-                    self.events = {eid: EventData.from_dict(ed) for eid, ed in raw_events.items()}
-                    self.conversations = data.get("conversations", {})
-                    logger.info("EventStore: data loaded from console channel.")
-                    break
+    async def _read_console(self):
+        channel = await self._channel()
+        check_history_access(channel)
+        async for message in channel.history(limit=None):
+            content = message.content or ""
+            if (message.author != self.bot.user or getattr(message, "webhook_id", None)
+                    or not content.startswith(self.MARKER)):
+                continue
+            self._snapshot = message
+            for attachment in message.attachments:
+                if attachment.filename.endswith(".json"):
+                    return json.loads((await attachment.read()).decode("utf-8-sig"))
+            body = content.partition("```json")[2].strip()
+            if not body.endswith("```"):
+                raise ValueError("Dernière sauvegarde des événements illisible.")
+            return json.loads(body[:-3])
+        self._snapshot = None
+        return {"events": {}, "conversations": {}}
+
+    async def _write_console(self, events, conversations, metadata):
+        channel = await self._channel()
+        payload = {
+            "events": {key: event.model_dump(mode="json", exclude_none=True) for key, event in events.items()},
+            "conversations": conversations,
+            "metadata": metadata,
+        }
+        body = json.dumps(payload, ensure_ascii=False).replace("`", "\\u0060")
+        content = f"{self.MARKER}\n```json\n{body}\n```"
+        if len(content.encode("utf-16-le")) // 2 <= 2000:
+            await self._publish(channel, content)
+        else:
+            with closing(discord.File(io.BytesIO(body.encode("utf-8")), filename="event_store.json")) as attachment:
+                await self._publish(channel, f"{self.MARKER} (fichier)", attachment)
+
+    async def _publish(self, channel, content, attachment=None):
+        if self._snapshot is not None:
+            try:
+                self._snapshot = await self._snapshot.edit(
+                    content=content, attachments=[attachment] if attachment else [],
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.NotFound:
+                self._snapshot = None
+                if attachment:
+                    attachment.reset(seek=True)
+        if self._snapshot is None:
+            kwargs = {"file": attachment} if attachment else {}
+            self._snapshot = await channel.send(content, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+        if not self._snapshot.pinned:
+            await self._snapshot.pin(reason="Sauvegarde des événements")
+
+    async def _change(self, table, key, value):
+        async with self._lock:
+            if self._uncertain or not self._loaded:
+                await self._reload()
+            sources = {"events": self.events, "conversations": self.conversations, "event_store_metadata": self.metadata}
+            current = sources[table]
+            candidate = dict(current)
+            if value is None:
+                candidate.pop(key, None)
+            else:
+                candidate[key] = value
+            sources[table] = candidate
+            self._uncertain = True
+            if self.backend == "postgres":
+                if value is None:
+                    await self.db.execute(f"DELETE FROM {table} WHERE id=$1", key)
+                else:
+                    encoded = value.model_dump_json() if isinstance(value, EventData) else json.dumps(value)
+                    await self.db.execute(
+                        f"INSERT INTO {table}(id, data) VALUES($1, $2) "
+                        "ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data", key, encoded,
+                    )
+            else:
+                await self._write_console(sources["events"], sources["conversations"], sources["event_store_metadata"])
+            self.events = sources["events"]
+            self.conversations = sources["conversations"]
+            self.metadata = sources["event_store_metadata"]
+            self._uncertain = False
+            logger.debug("Écriture événementielle confirmée : backend=%s table=%s id=%s", self.backend, table, key)
+            return key in current
 
     async def save_event(self, event_id: str, payload: EventData):
-        self.events[event_id] = payload
-        data_dict = payload.model_dump(mode="python", exclude_none=True)
-        if self.backend == "postgres" and self.db:
-            await self.db.execute(
-                "INSERT INTO events(id, data) VALUES($1, $2)"
-                " ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data",
-                event_id,
-                data_dict,
-            )
-        else:
-            await self._dump_console()
+        await self._change("events", str(event_id), payload)
 
     async def save_conversation(self, conv_id: str, transcript: Optional[list]):
-        if transcript is None:
-            self.conversations.pop(conv_id, None)
-        else:
-            self.conversations[conv_id] = transcript
-        if self.backend == "postgres" and self.db:
-            if transcript is None:
-                await self.db.execute("DELETE FROM conversations WHERE id=$1", conv_id)
-            else:
-                await self.db.execute(
-                    "INSERT INTO conversations(id, data) VALUES($1, $2)"
-                    " ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data",
-                    conv_id,
-                    transcript,
-                )
-        else:
-            await self._dump_console()
+        await self._change("conversations", str(conv_id), list(transcript) if transcript is not None else None)
 
     async def delete_event(self, event_id: str) -> bool:
-        existed = self.events.pop(event_id, None) is not None
-        if self.backend == "postgres" and self.db:
-            await self.db.execute("DELETE FROM events WHERE id=$1", event_id)
-        else:
-            await self._dump_console()
-        if existed:
-            logger.debug("EventStore: deleted event %s.", event_id)
-        return existed
+        return await self._change("events", str(event_id), None)
 
-    async def _dump_console(self):
-        channel = self.console_channel
-        if not channel:
-            channel = await self._resolve_console_channel()
-            self.console_channel = channel
-        if not channel:
-            return
-        data = {
-            "events": {eid: e.model_dump(mode="python", exclude_none=True) for eid, e in self.events.items()},
-            "conversations": self.conversations,
-        }
-        data_str = json.dumps(data, indent=4, ensure_ascii=False)
-        if len(data_str) < 1900:
-            await channel.send(f"{self.MARKER}\n```json\n{data_str}\n```")
-        else:
-            temp_path = "temp_event_store.json"
-            try:
-                with open(temp_path, "w", encoding="utf-8") as f:
-                    f.write(data_str)
-                await channel.send(
-                    f"{self.MARKER} (fichier)",
-                    file=discord.File(fp=temp_path, filename="event_store.json"),
-                )
-            finally:
-                try:
-                    os.remove(temp_path)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    logger.warning(
-                        "Failed to remove temporary event store file %s: %s",
-                        temp_path,
-                        exc,
+    async def save_operation(self, key: str, operation: Optional[dict]):
+        await self._change("event_store_metadata", "creation:" + key, dict(operation) if operation else None)
+
+    async def import_legacy(self, records: dict[str, EventData]):
+        async with self._lock:
+            if self._uncertain or not self._loaded:
+                await self._reload()
+            if self.metadata.get("legacy_imported"):
+                return
+            events = {**records, **self.events}
+            metadata = {**self.metadata, "legacy_imported": True}
+            self._uncertain = True
+            if self.backend == "postgres":
+                async with self.db.acquire() as connection, connection.transaction():
+                    for key, event in records.items():
+                        await connection.execute(
+                            "INSERT INTO events VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+                            key, event.model_dump_json(),
+                        )
+                    await connection.execute(
+                        "INSERT INTO event_store_metadata VALUES ('legacy_imported','true'::jsonb) "
+                        "ON CONFLICT (id) DO NOTHING"
                     )
+            else:
+                await self._write_console(events, self.conversations, metadata)
+            self.events, self.metadata = events, metadata
+            self._uncertain = False
+            logger.debug("Import des anciens événements terminé : %d fiches", len(records))

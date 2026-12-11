@@ -364,12 +364,22 @@ class MeteredModel:
                 if role != "writer" or maximum > reservation.maximum:
                     raise EvoError("La rédaction dépasse sa réservation de sécurité.")
                 identifier = reservation.identifier
-            await self.budget.check_ready()
-            if guard:
-                guarded = guard()
-                if inspect.isawaitable(guarded):
-                    await guarded
-            await self.budget.mark_submitted(identifier)
+            ready = False
+            try:
+                await self.budget.check_ready()
+                ready = True
+                if guard:
+                    guarded = guard()
+                    if inspect.isawaitable(guarded):
+                        await guarded
+                await self.budget.mark_submitted(identifier)
+            except (Exception, asyncio.CancelledError) as preparation_error:
+                if ready or isinstance(preparation_error, asyncio.CancelledError):
+                    try:
+                        await self.budget.release_if_unsubmitted(identifier)
+                    except Exception as refund_error:
+                        log.debug("evo guarded reservation release uncertain error=%s", type(refund_error).__name__)
+                raise
             response = await self.transport.create(payload)
             if not re.fullmatch(re.escape(MODEL) + r"(?:-\d{4}-\d{2}-\d{2})?", str(response.get("model", ""))):
                 await self.budget.block_current_month()
@@ -1534,6 +1544,33 @@ class EvoAgent:
                         raise EvoError("Une seule préparation d'image autorisée par demande.")
                     params = parse_arguments(images[0].get("arguments"), IMAGE_TOOL["parameters"])
                     others = [call for call in calls if call["name"] != "creer_image"]
+                    linked = getattr(ctx, "media_intent", None)
+                    if not others and linked:
+                        if not callable(getattr(ctx, "prepare_media", None)):
+                            raise EvoError("La préparation de l’affiche est indisponible.")
+                        action = "commande_sortie" if linked["operation"] == "activite" else PLAN_PUBLICATION["name"]
+                        if action not in universe:
+                            raise EvoError("La commande nécessaire à l’aperçu avec affiche est indisponible.")
+                        if state["generations"] >= limit or state["tools"] + 2 > self.config.max_tools:
+                            raise EvoError("La limite d’étapes empêche de préparer la demande avec son affiche.")
+                        state["tools"] += 1
+                        history.extend(outputs)
+                        history.append({"type": "function_call_output", "call_id": images[0]["call_id"],
+                                        "output": json_text({"statut": "Affiche prévue lors de l’aperçu."})})
+                        allowed = {action: universe[action], "demander_precision": BY_NAME["demander_precision"]["schema"]}
+                        _, _, next_calls, _ = await choose(history, allowed, {}, required=True)
+                        if len(next_calls) != 1 or next_calls[0]["name"] not in allowed:
+                            raise EvoError("L’aperçu avec affiche nécessite une seule action ou une précision.")
+                        next_call = next_calls[0]
+                        if next_call["name"] == "demander_precision":
+                            ctx.needs_clarification = True
+                            question_args = parse_arguments(next_call["arguments"], allowed["demander_precision"]["parameters"])
+                            return output_text(question_args["question"], ctx.sources, 500)
+                        if action == PLAN_PUBLICATION["name"]:
+                            return await semantic_publication(next_calls, allowed)
+                        if parse_arguments(next_call["arguments"], allowed[action]["parameters"])["action"] != "creer":
+                            raise EvoError("Cette affiche est destinée à la création d’une sortie.")
+                        return await prepare_proposal(ctx, next_calls, allowed)
                     if not others and not getattr(ctx, "media_routing_needed", False):
                         return await ctx.image_handler(**params)
                     if (len(others) == 1 and others[0]["name"] in {"commande_sortie", PLAN_PUBLICATION["name"]}

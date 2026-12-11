@@ -96,6 +96,53 @@ async def test_media_reaches_confirmed_destination_once(publication, monkeypatch
         assert "https://discord.com/channels/1/30/9001" in proposal.message.edit.await_args.kwargs["content"]
 
 
+@pytest.mark.parametrize("needs_details", [False, True])
+async def test_slash_activity_poster_selected_by_model_uses_bound_image_handler(agent, monkeypatch, needs_details):
+    ctx, calendar, _ = agent
+    permissions = ctx.guild.default_role.permissions
+    permissions.update(attach_files=True, embed_links=True)
+    ctx.guild.default_role._permissions = permissions.value
+    ctx.config = replace(ctx.config, cooldown=0, daily_nano=1_000_000_000)
+    ctx.bot.ensure_evo_leadership = AsyncMock()
+    ctx.interaction.response.defer = AsyncMock()
+    ctx.interaction.id = 990
+    ctx.interaction.edit_original_response = AsyncMock(return_value=ctx.interaction.message)
+    monkeypatch.setenv("EVO_ENABLED", "1")
+    monkeypatch.setattr("utils.evo_publication.resolve_destination", AsyncMock(return_value=ctx.guild.get_channel(301)))
+    params = {"prompt": "Une affiche de guilde", "mode": "generation", "format": "carre", "fond_transparent": False}
+    activity = dict(action="creer", activite=None, titre="Donjon", date="demain 20h",
+                    lieu=None, description=None, capacite=None, duree=None)
+    next_step = (function("demander_precision", {"question": "Quel horaire ?"})
+                 if needs_details else function("commande_sortie", activity))
+    async with native_agent(ctx, response([function("creer_image", params)]), response([next_step])) as (
+        engine, model, budget,
+    ):
+        cog = EvoCog(ctx.bot)
+        cog.config, cog.agent, cog.budget = ctx.config, engine, budget
+        provider = ImageTransport()
+        cog._images = ImageService(ctx.config, budget, cog._image_sessions, settings=ImageConfig(), transport=provider)
+        question = "Crée une sortie Donjon avec une affiche de guilde"
+        if not needs_details:
+            question += " demain à 20h"
+
+        await cog.evo.callback(cog, ctx.interaction, question, prive=True)
+
+        assert len(model.calls) == 2
+        assert not calendar.activities_data["events"]
+        assert {tool["name"] for tool in model.calls[1]["tools"]} == {
+            "commande_sortie", "demander_precision",
+        }
+        assert len(provider.calls) == (0 if needs_details else 1)
+        assert (await budget.status())["image_calls"] == len(provider.calls)
+        if needs_details:
+            assert ctx.interaction.edit_original_response.await_args.kwargs["content"] == "Quel horaire ?"
+        else:
+            proposal = cog._proposals[ctx.session_key]
+            assert proposal.ctx.media_asset.image.data == provider.result.data
+            assert ctx.interaction.edit_original_response.await_args.kwargs["attachments"]
+            proposal.discard()
+
+
 async def test_media_activity_binds_unchanged_artwork_and_returns_partial_calendar_receipt(agent, monkeypatch):
     ctx, calendar, _ = agent
     image = input_image()

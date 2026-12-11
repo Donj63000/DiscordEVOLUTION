@@ -232,9 +232,11 @@ async def test_external_cancellation_propagates_without_second_call():
 
 @pytest.mark.asyncio
 async def test_real_sdk_rate_limit_does_not_retry(monkeypatch):
+    """Je vérifie le nombre de requêtes après un 429, y compris au premier appel du SDK."""
     from openai import AsyncOpenAI
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
+    timeout = 30
     calls = []
 
     def handler(request):
@@ -244,8 +246,8 @@ async def test_real_sdk_rate_limit_does_not_retry(monkeypatch):
     def factory(**kwargs):
         return AsyncOpenAI(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False))
 
-    async with build_async_openai_client(factory, timeout=1, max_retries=0) as client:
+    async with build_async_openai_client(factory, timeout=timeout, max_retries=0) as client:
         with pytest.raises(OpenAIGenerationError, match="Limite"):
-            await _generate(client)
+            await _generate(client, timeout=timeout)
 
     assert len(calls) == 1

@@ -19,6 +19,7 @@ BUILD_MAINTENANCE = True
 BUILD_MAINTENANCE_REASON = "Evolution Build est temporairement indisponible pour maintenance."
 BUILD_COMMANDS = frozenset({"build"})
 EVO_COMMANDS = frozenset({"evo", "evo-oublier", "evo-budget"})
+MANUAL_STAFF_COMMANDS = frozenset({"annonce-verifier"})
 RETIRED_COMMANDS = frozenset({"event-rapide"})
 MANAGED_UNAVAILABLE_ROOTS = GEMINI_COMMANDS | OPENAI_COMMANDS | RETIRED_COMMANDS | EVO_COMMANDS | BUILD_COMMANDS
 RETIRED_SLASH_PATHS: dict[tuple[str, ...], str] = {

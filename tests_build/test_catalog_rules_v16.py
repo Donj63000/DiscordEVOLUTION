@@ -23,6 +23,17 @@ def normalized(category, *rows):
     return normalize([], {"famille": "equipements", "data": {category: list(rows)}})
 
 
+@pytest.mark.parametrize("source_date", ["2026-12-11", " 2026-12-11 "])
+def test_source_date_survives_catalog_round_trip(source_date):
+    payload = {"famille": "equipements", "genere_le": source_date,
+               "data": {"chapeaux": [source_row()]}}
+    archived = normalize([], payload)
+    restored = Catalog.model_validate_json(canonical(archived))
+    assert restored.generated_at == "2026-12-11"
+    assert len(restored.items) == 1
+    verify_snapshot(restored)
+
+
 @pytest.mark.parametrize("category,slot", [("familiers", "compagnon"), ("dragodindes", "compagnon"),
                                          ("dofus", "dofus_1"), ("boucliers", "bouclier"),
                                          ("pierre-d-ame", "arme"), ("filet-de-capture", "arme")])

@@ -312,6 +312,21 @@ class ImageDiscordWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.budget.status())["image_used_nano"], 3_691_500)
         self.agent.answer.assert_not_awaited()
 
+    async def test_activity_poster_without_calendar_does_not_spend_image_budget(self):
+        params = {"prompt": "Une affiche de guilde", "mode": "generation",
+                  "format": "carre", "fond_transparent": False}
+        model_transport = CapturingTransport([response([function("creer_image", params)])])
+        self.cog.agent = EvoAgent(self.settings, MeteredModel(self.settings, self.budget, model_transport))
+        question = "Crée une sortie donjon samedi à 20 h avec une affiche de guilde"
+
+        await self.cog.evo.callback(self.cog, self.interaction(990), question, prive=False)
+
+        offered = {tool["name"] for tool in model_transport.calls[0]["tools"]}
+        self.assertIn("creer_image", offered)
+        self.assertFalse(self.transport.calls)
+        self.assertEqual((await self.budget.status())["image_calls"], 0)
+        self.assertIn("indisponible", self.published[-1].content)
+
     async def test_model_selected_image_tool_returns_a_file_without_a_second_text_response(self):
         params = {"prompt": "Un visuel héroïque pour notre guilde", "mode": "generation",
                   "format": "carre", "fond_transparent": False}

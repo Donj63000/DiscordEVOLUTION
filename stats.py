@@ -134,6 +134,9 @@ class StatsCog(commands.Cog):
         self.store: StatsStore | None = None
         self.initialized = False
         self._init_lock = asyncio.Lock()
+        self._save_lock = asyncio.Lock()
+        self._collection_ready = asyncio.Event()
+        self._collection_ready.set()
         self._init_task: asyncio.Task | None = None
         try:
             self.max_logs = max(int(os.getenv("STATS_MAX_LOGS", str(DEFAULT_MAX_LOGS))), 0)
@@ -157,12 +160,15 @@ class StatsCog(commands.Cog):
                 return
             log.debug("StatsCog: init start for channel %s", STATS_CHANNEL_NAME)
             self.store = StatsStore(self.bot, STATS_CHANNEL_NAME)
-            loaded = None
-            try:
-                loaded = await self.store.load()
-            except Exception as exc:
-                print(f"[Stats] ?%chec du chargement via #{STATS_CHANNEL_NAME} : {exc}")
-            if not loaded and os.path.exists(DATA_FILE):
+            while True:
+                try:
+                    loaded = await self.store.load()
+                    break
+                except Exception:
+                    log.warning("Restauration des statistiques différée, lecture de #console impossible.",
+                                exc_info=True)
+                    await asyncio.sleep(10)
+            if loaded is None and os.path.exists(DATA_FILE):
                 try:
                     with open(DATA_FILE, "r", encoding="utf-8") as f:
                         loaded = json.load(f)
@@ -178,18 +184,26 @@ class StatsCog(commands.Cog):
         if not self.save_loop.is_running():
             self.save_loop.start()
 
-    async def save_stats_data(self):
-        stored = False
+    async def _await_restore(self):
+        if self._init_task is not None and not self.initialized:
+            await asyncio.shield(self._init_task)
+        await self._collection_ready.wait()
 
+    async def _save_to_console(self, data, *, force=False) -> bool:
         if self.store:
             try:
-                stored = await self.store.save(self.stats_data)
+                return await self.store.save(data, force=force)
             except Exception as exc:
                 log.warning("Stats: erreur persistance #%s : %s", STATS_CHANNEL_NAME, exc, exc_info=True)
+        return False
 
-        if stored:
-            return
+    async def save_stats_data(self):
+        async with self._save_lock:
+            if await self._save_to_console(self.stats_data):
+                return
+            self._save_local_copy()
 
+    def _save_local_copy(self):
         tmp_path = f"{DATA_FILE}.tmp"
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -207,9 +221,6 @@ class StatsCog(commands.Cog):
     async def save_loop(self):
         await self.save_stats_data()
 
-    def reset_stats_data(self):
-        self.stats_data = build_stats_state()
-
     def _append_log(self, bucket: str, entry: dict) -> None:
         logs = self.stats_data.setdefault("logs", {})
         items = logs.get(bucket)
@@ -223,6 +234,7 @@ class StatsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
+        await self._await_restore()
         if not self.stats_enabled:
             return
         if message.author.bot:
@@ -260,6 +272,7 @@ class StatsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        await self._await_restore()
         if not self.stats_enabled:
             return
         if after.author.bot:
@@ -285,6 +298,7 @@ class StatsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message):
+        await self._await_restore()
         if not self.stats_enabled:
             return
         if message.author and message.author.bot:
@@ -309,6 +323,7 @@ class StatsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_reaction_add(self, reaction: discord.Reaction, user: discord.Member):
+        await self._await_restore()
         if not self.stats_enabled:
             return
         if user.bot:
@@ -334,6 +349,7 @@ class StatsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_reaction_remove(self, reaction: discord.Reaction, user: discord.Member):
+        await self._await_restore()
         if not self.stats_enabled:
             return
         if user is None or user.bot:
@@ -359,6 +375,7 @@ class StatsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        await self._await_restore()
         if not self.stats_enabled:
             return
         voice_stats = self.stats_data["voice"]
@@ -397,6 +414,7 @@ class StatsCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_presence_update(self, before: discord.Member, after: discord.Member):
+        await self._await_restore()
         if not self.stats_enabled:
             return
         if before.bot:
@@ -490,7 +508,8 @@ class StatsCog(commands.Cog):
             ),
             inline=False
         )
-        embed.set_footer(text="Sauvegarde auto toutes les 60s.")
+        interval = self.save_loop.seconds + 60 * self.save_loop.minutes + 3600 * self.save_loop.hours
+        embed.set_footer(text=f"Sauvegarde automatique toutes les {interval:g} secondes.")
         await ctx.send(embed=embed)
 
     @stats_main.command(name="messages")
@@ -712,13 +731,27 @@ class StatsCog(commands.Cog):
     @stats_main.command(name="reset")
     @commands.has_role("Staff")
     async def stats_reset(self, ctx: commands.Context):
-        self.reset_stats_data()
-        await self.save_stats_data()
+        await self._await_restore()
+        async with self._save_lock:
+            self._collection_ready.clear()
+            try:
+                empty = build_stats_state()
+                confirmed = await self._save_to_console(empty, force=True)
+                if confirmed:
+                    self.stats_data = empty
+            finally:
+                self._collection_ready.set()
+        if not confirmed:
+            ctx.command_failed = True
+            await ctx.send("Réinitialisation impossible : sauvegarde dans #console non confirmée.")
+            return False
         await ctx.send("Les statistiques ont été **réinitialisées** avec succès.")
+        return True
 
     @stats_main.command(name="on")
     @commands.has_role("Staff")
     async def stats_on(self, ctx: commands.Context):
+        await self._await_restore()
         if self.stats_enabled:
             await ctx.send("La collecte de stats est déjà **active**.")
         else:
@@ -728,6 +761,7 @@ class StatsCog(commands.Cog):
     @stats_main.command(name="off")
     @commands.has_role("Staff")
     async def stats_off(self, ctx: commands.Context):
+        await self._await_restore()
         if not self.stats_enabled:
             await ctx.send("La collecte de stats est déjà **désactivée**.")
         else:

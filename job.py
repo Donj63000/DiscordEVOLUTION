@@ -47,6 +47,8 @@ CONSOLE_PRESERVE_MARKERS = (
     "===FORMER_MEMBERS===",
     "===BOTACTIVITES===",
     "===BOTPROFILES===",
+    "===BOTTICKETS===",
+    f"```{os.getenv('ANNOUNCE_DB_BLOCK', 'announce')}\n",
     "===LADDER_SNAPSHOT===",
     "===WARNINGS===",
     "===BOTUP===",

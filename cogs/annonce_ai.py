@@ -7,7 +7,7 @@ import os
 import re
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -195,6 +195,23 @@ class ScheduledAnnounce:
     mentions: List[str]
     status: str = "scheduled"
     console_message_id: Optional[int] = None
+    published_message_id: Optional[int] = None
+    legacy_unmarked: bool = False
+
+    def run_at(self) -> datetime:
+        scheduled = datetime.fromisoformat(self.run_at_iso)
+        return scheduled if scheduled.tzinfo else scheduled.replace(tzinfo=timezone.utc)
+
+    def console_content(self) -> str:
+        payload = asdict(self)
+        payload.pop("console_message_id")
+        if not self.legacy_unmarked:
+            payload.pop("legacy_unmarked")
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return f"```{ANNOUNCE_DB_BLOCK}\n{raw}\n```"
+
+    def marker(self) -> str:
+        return f"Annonce {self.id} · {self.console_message_id}"
 
 
 class AnnounceAICog(commands.Cog):
@@ -202,6 +219,7 @@ class AnnounceAICog(commands.Cog):
         self.bot = bot
         self._drafts: Dict[int, AnnounceDraft] = {}
         self._scheduled: Dict[str, ScheduledAnnounce] = {}
+        self._publication_lock = asyncio.Lock()
         self._client: Optional[AsyncOpenAI] = build_async_openai_client(AsyncOpenAI)
         self._supports_response_format = True
         self._response_format_mode = "json_schema"
@@ -637,11 +655,7 @@ class AnnounceAICog(commands.Cog):
         chan = await self._console_channel(guild)
         if not chan:
             return False
-        payload = asdict(sched)
-        payload["variant"] = asdict(sched.variant)
-        raw = json.dumps(payload, ensure_ascii=False, indent=2)
-        content = f"```{ANNOUNCE_DB_BLOCK}\n{raw}\n```"
-        msg = await chan.send(content)
+        msg = await chan.send(sched.console_content())
         sched.console_message_id = msg.id
         log.debug("Annonce programmée sauvegardée: %s", sched.id)
         return True
@@ -673,6 +687,8 @@ class AnnounceAICog(commands.Cog):
         limit = self._console_history_limit or 200
         messages = await self._fetch_console_history(chan, limit=limit)
         for message in messages:
+            if message.author != self.bot.user:
+                continue
             match = pattern.match(message.content or "")
             if not match:
                 continue
@@ -684,6 +700,7 @@ class AnnounceAICog(commands.Cog):
             if not sid:
                 continue
             if sid in self._scheduled and getattr(self._scheduled[sid], "console_message_id", None) == message.id:
+                await self._adopt_legacy(guild, self._scheduled[sid])
                 continue
             variant_data = data.get("variant") or {}
             variant = Variant(
@@ -705,28 +722,127 @@ class AnnounceAICog(commands.Cog):
                 mentions=data.get("mentions") or [],
                 status=data.get("status", "scheduled"),
                 console_message_id=message.id,
+                published_message_id=data.get("published_message_id"),
+                legacy_unmarked=data.get("legacy_unmarked") is True,
             )
+            if scheduled.status == "scheduled" and "published_message_id" not in data:
+                try:
+                    future = scheduled.run_at() > datetime.now(timezone.utc)
+                except (TypeError, ValueError):
+                    future = False
+                scheduled.status = "legacy_future" if future else "legacy_due"
             self._scheduled[scheduled.id] = scheduled
+            await self._adopt_legacy(guild, scheduled)
 
-    async def _update_console_entry(self, guild: discord.Guild, sched: ScheduledAnnounce) -> None:
+    async def _adopt_legacy(self, guild, sched):
+        if sched.status not in {"legacy_due", "legacy_future"}:
+            return
+        async with self._publication_lock:
+            if sched.status in {"legacy_due", "legacy_future"}:
+                target = "needs_review" if sched.status == "legacy_due" else "scheduled"
+                await self._transition(guild, sched, {"scheduled"}, target, importing=True)
+
+    async def _transition(self, guild, sched, expected, target, published_id=None, *, importing=False) -> bool:
+        """Je valide l'état durable avant de permettre l'envoi ou de confirmer son résultat."""
+        check_leadership = getattr(self.bot, "ensure_build_leadership", None)
+        if check_leadership is not None:
+            try:
+                await check_leadership()
+            except Exception:
+                log.debug("Transition annonce suspendue, verrou indisponible id=%s", sched.id, exc_info=True)
+                return False
         console = await self._console_channel(guild)
         if not console or not sched.console_message_id:
-            return
+            return False
         try:
             msg = await console.fetch_message(sched.console_message_id)
-        except Exception:
-            return
-        payload = asdict(sched)
-        payload["variant"] = asdict(sched.variant)
-        raw = json.dumps(payload, ensure_ascii=False, indent=2)
-        await msg.edit(content=f"```{ANNOUNCE_DB_BLOCK}\n{raw}\n```")
+            prefix = f"```{ANNOUNCE_DB_BLOCK}\n"
+            if msg.author != self.bot.user or not msg.content.startswith(prefix) or not msg.content.endswith("\n```"):
+                return False
+            persisted = json.loads(msg.content[len(prefix):-4])
+            if (persisted.get("id"), persisted.get("guild_id"), persisted.get("channel_id")) != (
+                sched.id, sched.guild_id, sched.channel_id,
+            ):
+                return False
+            state = persisted.get("status", "scheduled")
+            legacy = state == "scheduled" and "published_message_id" not in persisted
+            if state not in expected or importing and not legacy:
+                sched.status = state
+                sched.published_message_id = persisted.get("published_message_id")
+                sched.legacy_unmarked = persisted.get("legacy_unmarked") is True
+                return False
+            if legacy and not importing:
+                log.debug("Annonce ancienne en attente d’adoption id=%s", sched.id)
+                return False
+            unmarked = persisted.get("legacy_unmarked") is True or importing and target == "needs_review"
+            candidate = replace(sched, status=target, published_message_id=published_id, legacy_unmarked=unmarked)
+            content = candidate.console_content()
+            await msg.edit(content=content)
+            saved = await console.fetch_message(msg.id)
+            if saved.content != content or saved.author != self.bot.user:
+                return False
+        except (discord.HTTPException, OSError, ValueError, TypeError):
+            log.debug("Transition annonce non confirmée guild=%s id=%s cible=%s", guild.id, sched.id,
+                      target, exc_info=True)
+            return False
+        sched.status, sched.published_message_id = target, published_id
+        sched.legacy_unmarked = unmarked
+        return True
+
+    def _matches_publication(self, message, sched) -> bool:
+        return (message.author == self.bot.user and
+                any((embed.footer.text or "").split("\n")[-1] == sched.marker()
+                    for embed in message.embeds))
+
+    def _matches_legacy_publication(self, message, sched) -> bool:
+        """Le Staff peut identifier l’ancien envoi par son salon, son auteur et le contenu du brouillon."""
+        if (not sched.legacy_unmarked or sched.status != "needs_review" or message.author != self.bot.user
+                or message.id <= sched.console_message_id or len(message.embeds) != 1
+                or message.content != " ".join(sched.mentions)):
+            return False
+        try:
+            if message.created_at < sched.run_at():
+                return False
+        except (TypeError, ValueError):
+            return False
+        actual = message.embeds[0]
+        expected = self._variant_to_embed(sched.variant)
+        return (actual.title, actual.description, actual.colour, actual.footer.text, actual.image.url, actual.fields) == (
+            expected.title, expected.description, expected.colour, expected.footer.text, expected.image.url, expected.fields,
+        )
+
+    async def _reconcile(self, guild, channel, sched):
+        matches = []
+        try:
+            async with asyncio.timeout(15):
+                async for message in channel.history(limit=None, after=discord.Object(id=sched.console_message_id)):
+                    if self._matches_publication(message, sched):
+                        matches.append(message.id)
+                        if len(matches) > 1:
+                            break
+        except (discord.HTTPException, OSError):
+            log.debug("Historique de publication indisponible id=%s", sched.id, exc_info=True)
+            matches = []
+        if len(matches) == 1:
+            return await self._transition(guild, sched, {"publishing", "needs_review"}, "published", matches[0])
+        if sched.status == "publishing":
+            await self._transition(guild, sched, {"publishing"}, "needs_review")
+        return False
 
     async def _publish(self, sched: ScheduledAnnounce) -> bool:
+        async with self._publication_lock:
+            return await self._publish_locked(sched)
+
+    async def _publish_locked(self, sched: ScheduledAnnounce) -> bool:
         guild = self.bot.get_guild(sched.guild_id)
         if not guild:
             return False
         channel = guild.get_channel(sched.channel_id)
         if not isinstance(channel, discord.TextChannel):
+            return False
+        if sched.status == "publishing":
+            return await self._reconcile(guild, channel, sched)
+        if sched.status != "scheduled":
             return False
 
         variant = sched.variant
@@ -739,15 +855,17 @@ class AnnounceAICog(commands.Cog):
 
         content, allowed_mentions = self._build_mentions_payload(guild, sched.mentions)
         embed = self._variant_to_embed(variant)
-        try:
-            await channel.send(content=content, embed=embed, allowed_mentions=allowed_mentions)
-            log.debug("Annonce publiée: %s", sched.id)
-        except discord.HTTPException:
+        marker = sched.marker()
+        footer = (embed.footer.text or "")[:2047 - len(marker)]
+        embed.set_footer(text=(f"{footer}\n" if footer else "") + marker)
+        if not await self._transition(guild, sched, {"scheduled"}, "publishing"):
             return False
-
-        sched.status = "published"
-        await self._update_console_entry(guild, sched)
-        return True
+        try:
+            posted = await channel.send(content=content, embed=embed, allowed_mentions=allowed_mentions)
+            log.debug("Annonce publiée: %s", sched.id)
+        except (discord.HTTPException, OSError):
+            return await self._reconcile(guild, channel, sched)
+        return await self._transition(guild, sched, {"publishing"}, "published", posted.id)
 
     async def _send_preview(self, interaction: discord.Interaction, draft: AnnounceDraft) -> None:
         variant = draft.variants[draft.chosen]
@@ -1085,14 +1203,14 @@ class AnnounceAICog(commands.Cog):
                 mentions=draft.mentions,
                 status="scheduled",
             )
-            self.parent._scheduled[sched.id] = sched
             ok = await self.parent._save_to_console(interaction.guild, sched)
             if not ok:
                 await interaction.response.send_message(
-                    "⚠️ Sauvegarde dans #console impossible; la programmation pourrait se perdre.",
+                    "⚠️ Sauvegarde dans #console impossible. La programmation n'a pas été confirmée.",
                     ephemeral=True,
                 )
                 return
+            self.parent._scheduled[sched.id] = sched
             await interaction.response.edit_message(
                 content=(
                     f"✅ Annonce programmée pour **{dt.astimezone().strftime('%d/%m %H:%M')}** "
@@ -1140,14 +1258,18 @@ class AnnounceAICog(commands.Cog):
         for sched in self._scheduled.values():
             if sched.guild_id != ctx.guild.id:
                 continue
-            if sched.status != "scheduled":
+            if sched.status not in {"scheduled", "publishing", "needs_review", "legacy_due", "legacy_future"}:
                 continue
             try:
                 dt = datetime.fromisoformat(sched.run_at_iso)
             except Exception:
                 dt = None
             when = dt.astimezone().strftime("%d/%m %H:%M") if dt else "inconnu"
-            rows.append(f"`{sched.id}` • {when} • <#{sched.channel_id}>")
+            status = (" • à vérifier : utilise annonce-verifier avec l'identifiant du message, "
+                      "ou annonce-cancel après contrôle du salon" if sched.status != "scheduled" else "")
+            if sched.status in {"legacy_due", "legacy_future"}:
+                status = " • reprise ancienne en attente d’écriture dans #console ; envoi suspendu"
+            rows.append(f"`{sched.id}` • {when} • <#{sched.channel_id}>{status}")
         if not rows:
             await ctx.reply("Aucune annonce programmée.", mention_author=False)
             return
@@ -1157,17 +1279,60 @@ class AnnounceAICog(commands.Cog):
         await ctx.reply(content, mention_author=False)
 
     @commands.command(name="annonce-cancel", help="Annule une annonce programmée.")
-    async def annonce_cancel(self, ctx: commands.Context, announce_id: str) -> None:
+    async def annonce_cancel(self, ctx: commands.Context, announce_id: str) -> bool:
         if not isinstance(ctx.author, discord.Member) or not self._is_staff(ctx.author):
             await ctx.reply("❌ Commande réservée au staff.", mention_author=False)
-            return
+            return False
         sched = self._scheduled.get(announce_id)
         if not sched or sched.guild_id != ctx.guild.id:
             await ctx.reply("ID d'annonce introuvable.", mention_author=False)
+            return False
+        async with self._publication_lock:
+            if sched.status == "publishing":
+                await ctx.reply("Publication en cours de vérification. Consulte la liste des annonces.", mention_author=False)
+                return False
+            reviewed = sched.status == "needs_review"
+            assisted = (getattr(ctx, "slash_values", {}).get("_evo_cancel_scheduled_only")
+                        or getattr(getattr(ctx, "command", None), "qualified_name", None) == "iastaff")
+            if reviewed and assisted:
+                log.debug("Clôture manuelle requise pour l’annonce id=%s", sched.id)
+                ctx.command_failed = True
+                await ctx.reply("Le Staff doit contrôler le salon et fermer directement ce dossier.", mention_author=False)
+                return False
+            expected = {"needs_review"} if reviewed else {"scheduled"}
+            saved = sched.status in expected and await self._transition(ctx.guild, sched, expected, "canceled")
+        if not saved:
+            ctx.command_failed = True
+            await ctx.reply("Annulation non confirmée dans #console. Vérifie le statut avant de réessayer.", mention_author=False)
+            return False
+        outcome = ("Dossier fermé après vérification Staff. Un message déjà publié reste dans le salon."
+                   if reviewed else f"Annonce `{announce_id}` annulée.")
+        await ctx.reply(outcome, mention_author=False)
+        return True
+
+    @commands.command(name="annonce-verifier", help="Staff : confirmer dans #console une publication incertaine.")
+    async def annonce_verifier(self, ctx: commands.Context, announce_id: str, message_id: int) -> None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member) or not self._is_staff(ctx.author):
+            await ctx.reply("❌ Commande réservée au staff.", mention_author=False)
             return
-        sched.status = "canceled"
-        await self._update_console_entry(ctx.guild, sched)
-        await ctx.reply(f"Annonce `{announce_id}` annulée.", mention_author=False)
+        sched = self._scheduled.get(announce_id)
+        if not sched or sched.guild_id != ctx.guild.id or sched.status not in {"publishing", "needs_review"}:
+            await ctx.reply("Aucune publication à vérifier pour cet identifiant.", mention_author=False)
+            return
+        channel = ctx.guild.get_channel(sched.channel_id)
+        saved = False
+        if isinstance(channel, discord.TextChannel):
+            async with self._publication_lock:
+                try:
+                    found = await channel.fetch_message(message_id)
+                except (discord.HTTPException, OSError):
+                    found = None
+                if found is not None and (self._matches_publication(found, sched) or self._matches_legacy_publication(found, sched)):
+                    saved = await self._transition(ctx.guild, sched, {"publishing", "needs_review"},
+                                                   "published", found.id)
+        await ctx.reply("Publication confirmée dans #console." if saved else
+                        "Aucune confirmation. Vérifie l'identifiant du message dans le salon de destination.",
+                        mention_author=False)
 
     @tasks.loop(seconds=SCHEDULER_INTERVAL)
     async def scheduler_loop(self) -> None:
@@ -1177,14 +1342,12 @@ class AnnounceAICog(commands.Cog):
         now = datetime.now(timezone.utc)
         to_publish: List[ScheduledAnnounce] = []
         for scheduled in list(self._scheduled.values()):
-            if scheduled.status != "scheduled":
+            if scheduled.status not in {"scheduled", "publishing"}:
                 continue
             try:
-                run_at = datetime.fromisoformat(scheduled.run_at_iso)
-            except Exception:
+                run_at = scheduled.run_at()
+            except (TypeError, ValueError):
                 continue
-            if run_at.tzinfo is None:
-                run_at = run_at.replace(tzinfo=timezone.utc)
             if run_at <= now:
                 to_publish.append(scheduled)
         for scheduled in to_publish:

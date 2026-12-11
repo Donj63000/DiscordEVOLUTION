@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import discord
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from avis import build_staff_embed, is_cancel_message, normalize_name, parse_id_list
+import discord
+import pytest
+
+from avis import AvisFeedback, build_staff_embed, is_cancel_message, normalize_name, parse_id_list
 
 
 def test_normalize_name_strips_symbols():
@@ -32,3 +37,53 @@ def test_build_staff_embed_contains_context():
     assert "#avis" in embed.fields[0].value
     assert "AB12" in embed.title
     assert isinstance(embed, discord.Embed)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_open_only_one_private_feedback_session(monkeypatch):
+    cog = AvisFeedback(SimpleNamespace())
+    author = SimpleNamespace(id=7, bot=False, send=AsyncMock())
+    context = SimpleNamespace(author=author, guild=SimpleNamespace(name="Guilde"),
+                              channel=None, message=SimpleNamespace(delete=AsyncMock()))
+    dm = SimpleNamespace(send=AsyncMock())
+    staff = SimpleNamespace(send=AsyncMock())
+    first_started, release = asyncio.Event(), asyncio.Event()
+
+    async def open_dm(member):
+        if not first_started.is_set():
+            first_started.set()
+            await release.wait()
+        return dm
+
+    collect = AsyncMock(return_value="Mon avis de test.")
+    monkeypatch.setattr(cog, "_request_dm", open_dm)
+    monkeypatch.setattr(cog, "_collect_dm_feedback", collect)
+    monkeypatch.setattr(cog, "_resolve_staff_channel", lambda guild: staff)
+    first = asyncio.create_task(cog.avis_cmd.callback(cog, context))
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        await asyncio.wait_for(cog.avis_cmd.callback(cog, context), timeout=2)
+    finally:
+        release.set()
+        await first
+    assert context.message.delete.await_count == 2
+    assert collect.await_count == 1
+    staff.send.assert_awaited_once()
+    assert not cog.active_sessions
+
+@pytest.mark.asyncio
+async def test_cancelled_feedback_releases_reservation_before_dm_opens():
+    cog = AvisFeedback(SimpleNamespace())
+    entered = asyncio.Event()
+    async def delete(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+    author = SimpleNamespace(id=7, bot=False)
+    ctx = SimpleNamespace(author=author, message=SimpleNamespace(delete=delete))
+    task = asyncio.create_task(cog.avis_cmd.callback(cog, ctx))
+    await asyncio.wait_for(entered.wait(), 2)
+    assert author.id in cog.active_sessions
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert author.id not in cog.active_sessions

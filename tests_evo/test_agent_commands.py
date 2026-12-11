@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 
 from activite import ActiviteCog
+from players import PlayersCog
 from slash_commands import SlashCommandsCog
 from tests_evo.helpers import config
 from utils.evo_commands import command_schemas, execute_command, prepare_command
@@ -229,6 +230,27 @@ async def test_command_dispatch_respects_checks_cooldowns_and_actor(agent):
     with pytest.raises(EvoError):
         await execute_command(ctx, "commande_discord", plan)
     assert received == [USER]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["membre ajouter-mule", "membre retirer-mule"])
+async def test_mule_tool_forwards_the_confirmed_actor_and_reports_console_failure(agent, monkeypatch, route):
+    ctx, _, _ = agent
+    await ctx.bot.remove_cog("SlashCommandsCog")
+    monkeypatch.setattr(PlayersCog, "cog_load", AsyncMock())
+    players = PlayersCog(ctx.bot)
+    players.initialized = True
+    before = ["MaMule"] if route.endswith("retirer-mule") else []
+    players.persos_data[str(USER)] = {"discord_name": "Membre", "main": "Main", "mules": before.copy()}
+    players._resolve_console_channel = AsyncMock(return_value=None)
+    await ctx.bot.add_cog(players)
+    await ctx.bot.add_cog(SlashCommandsCog(ctx.bot))
+
+    plan = await command(ctx, route, "MaMule")
+    with pytest.raises(EvoError, match="pas confirmé"):
+        await execute_command(ctx, "commande_discord", plan)
+    assert players.persos_data[str(USER)]["mules"] == before
+    assert "#console" in str(ctx.interaction.followup.send.await_args)
 
 
 @pytest.mark.asyncio

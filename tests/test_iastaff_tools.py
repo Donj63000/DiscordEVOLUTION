@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from iastaff import IAStaff
+from players import PlayersCog
 
 
 class FakeMember:
@@ -111,24 +112,8 @@ class StubJobCog:
 class StubPlayersCog:
     def __init__(self):
         self.persos_data = {}
-        self.initialized = True
-        self.dump_ctx = None
-        self.console_channel = SimpleNamespace()
-
-    async def _ensure_initialized(self):
-        self.initialized = True
-
-    def _verifier_et_fusionner_id(self, vrai_id: str, *aliases: str):
-        return
-
-    async def dump_data_to_console(self, ctx):
-        self.dump_ctx = ctx
-
-    async def _resolve_console_channel(self, guild=None):
-        return self.console_channel
-
-    async def _load_data_from_console(self, channel):
-        return True
+        self.change_mule = AsyncMock(return_value=True)
+        self._ensure_initialized = AsyncMock()
 
 
 @pytest.fixture
@@ -232,6 +217,32 @@ async def test_dispatch_command_tool_stats_enable_handles_group_command(iastaff_
 
     ctx.invoke.assert_awaited_once_with(stats_on_cmd)
     assert "activée" in ack
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "command", "args"), [
+    ("stats_reset", "stats reset", {}),
+    ("reset_warnings", "resetwarnings", {"member": "<@222>"}),
+])
+@pytest.mark.parametrize("saved", [True, False])
+async def test_confirmed_reset_reports_persistence(iastaff_tools_cog, tool, command, args, saved):
+    member = FakeMember(222, "ModZero")
+    ctx = FakeContext(members=[member])
+    reset = object()
+    iastaff_tools_cog.bot.get_command = lambda name: reset if name == command else None
+    ctx.invoke.return_value = saved
+
+    await iastaff_tools_cog._dispatch_command_tool(ctx, tool, args)
+    ctx.invoke.assert_not_awaited()
+    nonce, = iastaff_tools_cog.pending_confirmations
+    reply = await iastaff_tools_cog._confirm_pending_action(ctx, nonce)
+
+    ctx.invoke.assert_awaited_once_with(reset, **({"member": member} if args else {}))
+    if saved:
+        assert "réinitialisé" in reply
+    else:
+        assert "#console" in reply
+        assert "réinitialisé" not in reply
 
 
 @pytest.mark.asyncio
@@ -373,7 +384,7 @@ async def test_add_member_mule_creates_entry(iastaff_tools_cog):
     )
 
     assert "Diso-Farm" in ack
-    assert "Diso-Farm" in stub_players.persos_data[str(member.id)]["mules"]
+    stub_players.change_mule.assert_awaited_once_with(member.id, member.display_name, "Diso-Farm", add=True, guild=ctx.guild)
 
 
 @pytest.mark.asyncio
@@ -393,7 +404,60 @@ async def test_remove_member_mule_updates_data(iastaff_tools_cog):
     )
 
     assert "retirée" in ack
-    assert not stub_players.persos_data[str(member.id)]["mules"]
+    stub_players.change_mule.assert_awaited_once_with(member.id, member.display_name, "Diso-Farm", add=False, guild=ctx.guild)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "initial_mules", "confirmation"), [
+    ("add_member_mule", [], "ajoutée"),
+    ("remove_member_mule", ["Diso-Farm"], "retirée"),
+])
+async def test_mule_tool_requires_console_before_success(
+    iastaff_tools_cog, monkeypatch, tool, initial_mules, confirmation,
+):
+    member = FakeMember(666, "Diso-Team")
+    ctx = FakeContext(members=[member])
+    players = PlayersCog(iastaff_tools_cog.bot)
+    players.initialized = True
+    member_key = str(member.id)
+    players.persos_data[member_key] = {
+        "discord_name": member.display_name, "main": "Diso", "mules": list(initial_mules),
+    }
+    monkeypatch.setattr(players, "_resolve_console_channel", AsyncMock(return_value=None))
+    monkeypatch.setattr("players.sauvegarder_donnees", lambda data: None)
+    iastaff_tools_cog.players_stub = players
+    call = SimpleNamespace(function=SimpleNamespace(
+        name=tool, arguments='{"member": "Diso-Team", "mule": "Diso-Farm"}',
+    ))
+    response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[call]))])
+    iastaff_tools_cog.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=response))),
+    )
+
+    ack = await iastaff_tools_cog._try_chat_with_tools(ctx, [{"role": "user", "content": "Ma mule"}])
+
+    assert f"Mule **Diso-Farm** {confirmation}" not in ack
+    assert "#console" in ack
+    assert players.persos_data[member_key]["mules"] == initial_mules
+
+
+@pytest.mark.asyncio
+async def test_staff_mule_requires_an_unambiguous_discord_identity(iastaff_tools_cog):
+    first, second = FakeMember(101, "Même-nom"), FakeMember(202, "Même-nom")
+    ctx = FakeContext(members=[first, second])
+    players = StubPlayersCog()
+    iastaff_tools_cog.players_stub = players
+    with pytest.raises(RuntimeError, match="identifiant Discord"):
+        await iastaff_tools_cog._dispatch_command_tool(
+            ctx, "add_member_mule", {"member": "Même-nom", "mule": "Diso-Farm"},
+        )
+    players.change_mule.assert_not_awaited()
+    players.change_mule.return_value = False
+    ack = await iastaff_tools_cog._dispatch_command_tool(
+        ctx, "add_member_mule", {"member": "<@202>", "mule": "Diso-Farm"},
+    )
+    players.change_mule.assert_awaited_once_with(second.id, second.display_name, "Diso-Farm", add=True, guild=ctx.guild)
+    assert "déjà enregistrée" in ack
 
 
 @pytest.mark.asyncio
@@ -431,7 +495,8 @@ async def test_run_bot_command_requires_confirmation_by_default(iastaff_tools_co
 
 
 @pytest.mark.asyncio
-async def test_run_bot_command_blocks_dangerous_commands(iastaff_tools_cog):
+@pytest.mark.parametrize("command", ["clear", "annonce-verifier"])
+async def test_run_bot_command_blocks_dangerous_commands(iastaff_tools_cog, command):
     ctx = FakeContext()
     iastaff_tools_cog.bot.get_command = lambda name: object()
 
@@ -439,9 +504,10 @@ async def test_run_bot_command_blocks_dangerous_commands(iastaff_tools_cog):
         await iastaff_tools_cog._dispatch_command_tool(
             ctx,
             "run_bot_command",
-            {"command": "clear"},
+            {"command": command},
             skip_confirmation=True,
         )
+    ctx.invoke.assert_not_awaited()
 
 
 @pytest.mark.asyncio

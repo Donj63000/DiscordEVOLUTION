@@ -10,6 +10,7 @@ import asyncio
 from datetime import datetime, time as datetime_time
 import discord
 from discord.ext import commands, tasks
+from utils.command_policy import MANUAL_STAFF_COMMANDS
 from utils.openai_config import (
     build_async_openai_client,
     resolve_openai_model,
@@ -105,7 +106,7 @@ IASTAFF_RUN_COMMAND_WHITELIST = {
     if item.strip()
 }
 
-IASTAFF_RUN_COMMAND_BLOCKLIST = {
+IASTAFF_RUN_COMMAND_BLOCKLIST = MANUAL_STAFF_COMMANDS | {
     "clear",
     "iastaff",
     "staffia",
@@ -670,12 +671,16 @@ class IAStaff(commands.Cog):
     async def morning_greeting(self):
         if not self.bot.is_ready():
             return
+        channels = self._resolve_morning_channels()
+        if not channels:
+            log.debug("IA Staff : aucune destination pour la salutation du matin.")
+            return
         message = await self._generate_morning_message()
         if not message:
             message = self.morning_message
         if not message:
             return
-        for channel in self._resolve_morning_channels():
+        for channel in channels:
             try:
                 await channel.send(
                     _sanitize_discord_mentions(message),
@@ -1369,19 +1374,6 @@ class IAStaff(commands.Cog):
         except Exception:
             return None
 
-    async def _refresh_players_data(self, players_cog, ctx: commands.Context):
-        guild = getattr(ctx, "guild", None)
-        try:
-            channel = await players_cog._resolve_console_channel(guild)
-        except Exception:
-            channel = None
-        if channel is None:
-            return
-        try:
-            await players_cog._load_data_from_console(channel)
-        except Exception:
-            return
-
     async def _summarize_job_profession(self, ctx: commands.Context, profession: str) -> str:
         job_cog = self._get_job_cog()
         guild = getattr(ctx, "guild", None)
@@ -1486,27 +1478,31 @@ class IAStaff(commands.Cog):
         raise RuntimeError(f"Membre introuvable pour les métiers : {value}.")
 
     def _resolve_players_target(self, players_cog, ctx: commands.Context, member_raw: str) -> tuple[str, str]:
-        if not member_raw:
-            raise RuntimeError("Membre requis pour gérer le profil.")
-        member = self._resolve_member_argument(ctx, member_raw)
-        if member:
-            players_cog._verifier_et_fusionner_id(str(member.id), member.display_name)
-            return str(member.id), member.display_name
         value = member_raw.strip()
-        lowered = value.lower()
-        for key, data in (players_cog.persos_data or {}).items():
-            candidates = (
-                data.get("discord_name", ""),
-                data.get("main", ""),
-            )
-            for candidate in candidates:
-                if candidate and candidate.lower() == lowered:
-                    return str(key), candidate
-        if value in players_cog.persos_data:
-            entry = players_cog.persos_data[value]
-            label = entry.get("discord_name") or entry.get("main") or value
-            return value, label
-        raise RuntimeError(f"Profil introuvable pour {value}.")
+        mention = re.fullmatch(r"<@!?(\d+)>", value)
+        if mention:
+            value = mention[1]
+        records = players_cog.persos_data
+        if value.isdecimal():
+            member = ctx.guild.get_member(int(value))
+            if member is not None:
+                return value, member.display_name
+            if value in records:
+                entry = records[value]
+                return value, entry.get("discord_name") or entry.get("main") or value
+            raise RuntimeError(f"Profil introuvable pour {value}.")
+        name = value.casefold()
+        matches = {
+            str(member.id): member.display_name for member in ctx.guild.members
+            if name in {member.name.casefold(), member.display_name.casefold()}
+        }
+        for uid, entry in records.items():
+            aliases = (entry.get("discord_name"), entry.get("main"))
+            if str(uid).isdecimal() and any(isinstance(alias, str) and alias.casefold() == name for alias in aliases):
+                matches.setdefault(str(uid), entry.get("discord_name") or entry.get("main") or str(uid))
+        if len(matches) == 1:
+            return next(iter(matches.items()))
+        raise RuntimeError("Précise l’identifiant Discord du membre correspondant à ce profil.")
 
     async def _set_member_job(self, ctx: commands.Context, member_raw: str, job_name: str, level_value: int) -> str:
         job_cog = self._get_job_cog()
@@ -1553,56 +1549,22 @@ class IAStaff(commands.Cog):
             f"Le métier **{canonical}** a été retiré pour **{display_name}**.",
         )
 
-    async def _add_member_mule(self, ctx: commands.Context, member_raw: str, mule_name: str) -> str:
-        players_cog = self._get_players_cog()
-        if players_cog is None:
+    async def _change_member_mule(self, ctx, member_raw: str, mule_name: str, *, add: bool) -> str:
+        players = self._get_players_cog()
+        if players is None or ctx.guild is None:
             raise RuntimeError("Module membres indisponible.")
-        await players_cog._ensure_initialized()
-        await self._refresh_players_data(players_cog, ctx)
-        target_id, display_name = self._resolve_players_target(players_cog, ctx, member_raw)
-        entry = players_cog.persos_data.setdefault(
-            target_id,
-            {"discord_name": display_name or target_id, "main": "", "mules": []},
-        )
-        entry["discord_name"] = display_name or entry.get("discord_name") or target_id
-        mules = entry.setdefault("mules", [])
-        if any(isinstance(mule, str) and mule.lower() == mule_name.lower() for mule in mules):
-            return self._format_command_summary(
-                ["[IA] membre.addmule"],
-                f"La mule **{mule_name}** est déjà enregistrée pour **{display_name}**.",
-            )
-        mules.append(mule_name)
-        await players_cog.dump_data_to_console(ctx)
-        return self._format_command_summary(
-            ["[IA] membre.addmule"],
-            f"Mule **{mule_name}** ajoutée pour **{display_name}**.",
-        )
-
-    async def _remove_member_mule(self, ctx: commands.Context, member_raw: str, mule_name: str) -> str:
-        players_cog = self._get_players_cog()
-        if players_cog is None:
-            raise RuntimeError("Module membres indisponible.")
-        await players_cog._ensure_initialized()
-        await self._refresh_players_data(players_cog, ctx)
-        target_id, display_name = self._resolve_players_target(players_cog, ctx, member_raw)
-        entry = players_cog.persos_data.get(target_id)
-        if not entry:
-            raise RuntimeError(f"Aucune fiche trouvée pour {display_name}.")
-        mules = entry.get("mules", [])
-        idx = None
-        for i, mule in enumerate(mules):
-            if isinstance(mule, str) and mule.lower() == mule_name.lower():
-                idx = i
-                break
-        if idx is None:
-            raise RuntimeError(f"La mule {mule_name} n'est pas enregistrée pour {display_name}.")
-        removed = mules.pop(idx)
-        entry["mules"] = mules
-        await players_cog.dump_data_to_console(ctx)
-        return self._format_command_summary(
-            ["[IA] membre.delmule"],
-            f"Mule **{removed}** retirée pour **{display_name}**.",
-        )
+        await players._ensure_initialized()
+        target_id, display_name = self._resolve_players_target(players, ctx, member_raw)
+        changed = await players.change_mule(int(target_id), display_name, mule_name, add=add, guild=ctx.guild)
+        command = "membre.addmule" if add else "membre.delmule"
+        if changed:
+            action = "ajoutée" if add else "retirée"
+            message = f"Mule **{mule_name}** {action} pour **{display_name}**."
+        elif add:
+            message = f"La mule **{mule_name}** est déjà enregistrée pour **{display_name}**."
+        else:
+            message = f"La mule **{mule_name}** n'est pas enregistrée pour **{display_name}**."
+        return self._format_command_summary([f"[IA] {command}"], message)
 
     async def _grant_role(self, ctx: commands.Context, member_raw: str, role_raw: str) -> str:
         member = self._resolve_member_argument(ctx, member_raw)
@@ -1736,7 +1698,12 @@ class IAStaff(commands.Cog):
                 channel_id,
                 {"args": pos_args, "kwargs": kwargs},
             )
-            return await ctx.invoke(command, *pos_args, **kwargs)
+            result = await ctx.invoke(command, *pos_args, **kwargs)
+            if result is False and cmd_name in {"resetwarnings", "stats reset"}:
+                raise RuntimeError(f"Sauvegarde de `!{cmd_name}` non confirmée dans #console.")
+            if result is False and cmd_name.casefold() == "annonce-cancel":
+                raise RuntimeError("Annulation non confirmée. Consulte directement la liste des annonces.")
+            return result
 
         if normalized == "create_activity":
             title = (payload.get("title") or "").strip()
@@ -1893,18 +1860,12 @@ class IAStaff(commands.Cog):
             if not member_ref or not job_name:
                 raise RuntimeError("Informations manquantes pour remove_member_job")
             return await self._remove_member_job(ctx, member_ref, job_name)
-        if normalized == "add_member_mule":
+        if normalized in {"add_member_mule", "remove_member_mule"}:
             member_ref = (payload.get("member") or "").strip()
             mule_name = (payload.get("mule") or "").strip()
             if not member_ref or not mule_name:
-                raise RuntimeError("Informations manquantes pour add_member_mule")
-            return await self._add_member_mule(ctx, member_ref, mule_name)
-        if normalized == "remove_member_mule":
-            member_ref = (payload.get("member") or "").strip()
-            mule_name = (payload.get("mule") or "").strip()
-            if not member_ref or not mule_name:
-                raise RuntimeError("Informations manquantes pour remove_member_mule")
-            return await self._remove_member_mule(ctx, member_ref, mule_name)
+                raise RuntimeError(f"Informations manquantes pour {normalized}")
+            return await self._change_member_mule(ctx, member_ref, mule_name, add=normalized == "add_member_mule")
         if normalized == "run_bot_command":
             command_name = (payload.get("command") or "").strip()
             if not command_name:
@@ -2233,7 +2194,7 @@ class IAStaff(commands.Cog):
             self.history.pop(channel_id, None)
             await ctx.reply("Historique du salon effacé ✅", mention_author=False)
             return
-        if low.startswith("confirm"):
+        if low.split(maxsplit=1)[0] == "confirm":
             parts = msg.split(None, 1)
             if len(parts) < 2 or not parts[1].strip():
                 await ctx.reply("Précise le nonce à confirmer : `!iastaff confirm <nonce>`.", mention_author=False)

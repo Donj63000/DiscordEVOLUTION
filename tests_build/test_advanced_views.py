@@ -2,6 +2,7 @@
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 
@@ -100,6 +101,36 @@ async def test_damage_without_manual_values_opens_simulator(cog, actor, build):
         await BuildCog.damage.callback(cog, interaction, build.id, element="te")
     for item in list(cog.tracked):
         item.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale, armed", [(False, False), (False, True), (True, True)])
+async def test_weapon_selection_requires_displayed_revision(cog, actor, build, item_factory, stale, armed):
+    from utils.build.catalog import freeze_catalog
+
+    item = item_factory(15, "arme")
+    catalog = freeze_catalog([item])
+    shown = revised(build, catalog_id=catalog.id)
+    if armed:
+        shown = shown.with_slot("arme", equip(item))
+    current = revised(shown, revision=shown.revision + int(stale))
+    cog.service.inspect.return_value = (current, None, catalog)
+    cog.repository.put_snapshot = AsyncMock()
+    view = SimulatorView(cog, actor, shown)
+    interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
+    try:
+        if stale or not armed:
+            with pytest.raises(BuildError, match="changé" if stale else "Équipe"):
+                await view.weapon.callback(interaction)
+            cog.repository.put_snapshot.assert_not_awaited()
+            cog.send_view.assert_not_awaited()
+        else:
+            await view.weapon.callback(interaction)
+            cog.repository.put_snapshot.assert_awaited_once()
+            assert cog.send_view.await_args.kwargs["view"].build == current
+    finally:
+        for tracked in tuple(cog.tracked):
+            tracked.stop()
 
 
 @pytest.mark.asyncio
@@ -220,15 +251,56 @@ async def test_comparison_keeps_left_revision_from_menu_creation(cog, actor, bui
     interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
     await parent.compare.callback(interaction)
     selection = cog.send_view.await_args.kwargs["view"]
-    selection.children[0]._values = [other.id]
+    selector = next(child for child in selection.children if hasattr(child, "options"))
+    selector._values = [other.id]
     changed = revised(build, revision=build.revision + 1)
     parent.build = changed
     _, report, catalog = await cog.service.inspect(actor, build.id)
     cog.service.inspect.return_value = (changed, report, catalog)
     with pytest.raises(BuildError, match="changé"):
-        await selection.children[0].callback(interaction)
+        await selector.callback(interaction)
     for view in tuple(cog.tracked):
         view.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alternatives", [1, 25, 26, 99])
+async def test_simulator_can_compare_last_owned_build(cog, actor, build, alternatives):
+    attack = freeze_attack(id="spell:1", name="Sort test", critical_denominator=0,
+                           normal_lines=(AttackLine(element="te", minimum=1, maximum=2),))
+    simulator = SimulatorView(cog, actor, build, attack)
+    builds = [revised(build, id=str(UUID(int=i)), name=f"Build {i}") for i in range(1, alternatives + 1)]
+    cog.repository.list = AsyncMock(return_value=[build, *builds])
+    _, report, catalog = await cog.service.inspect(actor, build.id)
+    by_id = {row.id: row for row in [build, *builds]}
+    cog.service.inspect.side_effect = lambda requester, identifier: (by_id[identifier], report, catalog)
+    interaction = SimpleNamespace(
+        response=SimpleNamespace(defer=AsyncMock(), edit_message=AsyncMock()),
+        original_response=AsyncMock(), followup=SimpleNamespace(send=AsyncMock()),
+    )
+    try:
+        await simulator.compare.callback(interaction)
+        view = cog.send_view.await_args.kwargs["view"]
+        menu = next(child for child in view.children if hasattr(child, "options"))
+        assert [option.value for option in menu.options] == [row.id for row in builds[:25]]
+        for offset in range(25, alternatives, 25):
+            next_page = next(child for child in view.children if getattr(child, "label", "") == "Suivant")
+            assert not next_page.disabled
+            await next_page.callback(interaction)
+            view = interaction.response.edit_message.await_args.kwargs["view"]
+            menu = next(child for child in view.children if hasattr(child, "options"))
+            assert [option.value for option in menu.options] == [row.id for row in builds[offset:offset + 25]]
+        menu._values = [builds[-1].id]
+        await menu.callback(interaction)
+        result = interaction.followup.send.await_args.kwargs["file"]
+        with result.fp:
+            comparison = json.load(result.fp)
+        result.close()
+        assert comparison["left_build"] == build.id
+        assert comparison["right_build"] == builds[-1].id
+    finally:
+        for view in tuple(cog.tracked):
+            view.stop()
 
 
 @pytest.mark.asyncio

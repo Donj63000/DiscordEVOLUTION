@@ -2,11 +2,13 @@
 from __future__ import annotations
 import asyncio
 import json
+import logging
 import os
 import re
 import unicodedata
 import io
 import hashlib
+from contextlib import closing
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
@@ -29,6 +31,7 @@ CHANNEL_CONSOLE_NAME = os.getenv("CHANNEL_CONSOLE", "console")
 PROFILES_FILENAME = os.getenv("PROFILES_FILENAME", "profiles_data.json")
 PROFILES_MARKER = os.getenv("PROFILES_MARKER", "===BOTPROFILES===")
 HISTORY_SCAN_LIMIT = int(os.getenv("CONSOLE_HISTORY_LIMIT", "300"))
+log = logging.getLogger(__name__)
 
 
 def _read_bool_env(name: str, default: bool) -> bool:
@@ -231,10 +234,16 @@ class ConsoleProfileStore:
     async def _load_blob(self, guild_id: int) -> dict:
         ch = await self._get_console_channel(guild_id)
         async for msg in ch.history(limit=HISTORY_SCAN_LIMIT, oldest_first=False):
+            if msg.author != self.bot.user:
+                continue
+            checksum = re.search(r"\betag:([a-f0-9]{32})\b", msg.content or "")
             # priorité: pièce jointe du bon nom
             for att in msg.attachments:
                 if att.filename == PROFILES_FILENAME:
                     data = await att.read()
+                    if checksum and hashlib.md5(data).hexdigest() != checksum[1]:
+                        log.debug("Empreinte invalide dans le snapshot profils %s", msg.id)
+                        continue
                     try:
                         return json.loads(data.decode("utf-8"))
                     except Exception:
@@ -244,6 +253,8 @@ class ConsoleProfileStore:
                 for att in msg.attachments:
                     if att.filename.endswith(".json"):
                         data = await att.read()
+                        if checksum and hashlib.md5(data).hexdigest() != checksum[1]:
+                            continue
                         try:
                             return json.loads(data.decode("utf-8"))
                         except Exception:
@@ -271,30 +282,49 @@ class ConsoleProfileStore:
         if last and ("etag:" in (last.content or "")) and (digest in last.content):
             return
 
-        b = data_canon.encode("utf-8")
-        buf = io.BytesIO(b)
-        buf.seek(0)
-        try:
-            if last:
-                try:
-                    await last.edit(
-                        content=f"{header} (fichier)",
-                        attachments=[discord.File(buf, filename=PROFILES_FILENAME)],
-                    )
-                except Exception:
-                    try:
-                        await last.delete()
-                    except Exception:
-                        pass
-                    buf.seek(0)
-                    await ch.send(content=f"{header} (fichier)", file=discord.File(buf, filename=PROFILES_FILENAME))
-            else:
-                await ch.send(content=f"{header} (fichier)", file=discord.File(buf, filename=PROFILES_FILENAME))
-        finally:
+        payload = data_canon.encode("utf-8")
+        content = f"{header} (fichier)"
+        async def matches(message):
+            if message.author != self.bot.user or message.content != content:
+                return False
+            attachment = next((att for att in message.attachments if att.filename == PROFILES_FILENAME), None)
+            return attachment is not None and await attachment.read() == payload
+
+        if last:
             try:
-                buf.close()
-            except Exception:
-                pass
+                with closing(discord.File(io.BytesIO(payload), filename=PROFILES_FILENAME)) as attachment:
+                    await last.edit(content=content, attachments=[attachment])
+                return
+            except (discord.HTTPException, OSError):
+                log.debug("Édition incertaine du snapshot profils dans %s.", guild_id)
+                try:
+                    current = await ch.fetch_message(last.id)
+                except discord.NotFound:
+                    current = None
+                if current is not None and await matches(current):
+                    return
+        try:
+            with closing(discord.File(io.BytesIO(payload), filename=PROFILES_FILENAME)) as attachment:
+                replacement = await ch.send(content=content, file=attachment)
+        except (discord.HTTPException, OSError):
+            async for message in ch.history(limit=HISTORY_SCAN_LIMIT, oldest_first=False):
+                if last and message.id <= last.id:
+                    continue
+                if await matches(message):
+                    replacement = message
+                    break
+            else:
+                raise
+        verified = await ch.fetch_message(replacement.id)
+        if not await matches(verified):
+            raise RuntimeError("Le nouvel instantané des profils n'a pas pu être vérifié.")
+        if last:
+            if getattr(last, "pinned", False):
+                await verified.pin(reason="Remplacement de l’instantané des profils")
+            try:
+                await last.delete()
+            except (discord.HTTPException, OSError):
+                log.debug("Ancien snapshot profils conservé dans %s après remplacement", guild_id)
 
     async def ensure_unique_slug(self, guild_id: int, base_slug: str, owner_id: int) -> str:
         blob = await self._load_blob(guild_id)
@@ -785,7 +815,7 @@ async def ask_loop(
 # ─────────────────────────────────────────────────────────────────────────────
 # SCORE: configuration & normalisation (0 binaire, lecture #console)
 # ─────────────────────────────────────────────────────────────────────────────
-import math, json
+import math
 
 # Mode d'échelle pour normalisation (comme tes barres)
 SCORE_SCALE_MODE = os.getenv("PROFILE_BAR_MODE", "guild").lower()  # "guild" recommandé pour ladder

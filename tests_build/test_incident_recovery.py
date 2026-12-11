@@ -92,7 +92,7 @@ async def test_startup_retries_catalog_even_when_storage_is_ready(monkeypatch):
         ready=True, catalogs=catalogs, start_error="catalogue indisponible",
     )
     calls = []
-    async def initialize():
+    async def initialize(**kwargs):
         calls.append(1)
         if len(calls) == 2:
             catalogs.latest = object()
@@ -143,6 +143,56 @@ def catalog_service(tmp_path, repository):
     overrides = tmp_path / "overrides.json"
     overrides.write_text('{"schema_version":1,"items":{},"sets":[]}', encoding="utf-8")
     return CatalogService(repository, lambda: wiki, overrides), wiki
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore_existing", [False, True])
+async def test_real_startup_and_explicit_equipment_refresh(
+    tmp_path, monkeypatch, catalog, restore_existing,
+):
+    """Je distingue la restauration au démarrage d'une actualisation demandée par le Staff."""
+    from utils.build.service import BuildService
+
+    monkeypatch.setenv("BUILD_ENABLED", "true")
+    monkeypatch.setenv("BUILD_SET_ENRICHMENT", "false")
+    member = SimpleNamespace(id=1, bot=False, guild_permissions=SimpleNamespace(manage_guild=True))
+    guild = SimpleNamespace(get_member=lambda identifier: member if identifier == member.id else None)
+    bot = SimpleNamespace(wait_until_ready=AsyncMock(), get_guild=lambda identifier: guild)
+    cog = BuildCog(bot)
+    repository = MemoryRepository()
+    cog.repository = repository
+    cog.catalogs, wiki = catalog_service(tmp_path, repository)
+    cog.service = BuildService(repository, cog.catalogs, cog.rules)
+    if restore_existing:
+        await repository.put_snapshot("catalog", catalog.id, canonical(catalog))
+
+    await asyncio.wait_for(cog.start_when_ready(), timeout=5)
+
+    assert cog.ready and cog.startup_attempts == 1
+    if restore_existing:
+        assert cog.catalogs.latest == catalog
+        wiki.client.items.assert_not_awaited()
+        wiki.enrichment_client.catalog.assert_not_awaited()
+    else:
+        assert cog.catalogs.latest is not None
+        wiki.client.items.assert_awaited_once_with()
+        wiki.enrichment_client.catalog.assert_awaited_once_with("equipements")
+    assert await repository.latest_snapshot("catalog") == canonical(cog.catalogs.latest)
+
+    wiki.client.items.reset_mock()
+    wiki.enrichment_client.catalog.reset_mock()
+    interaction = SimpleNamespace(
+        guild_id=7, user=member, response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+    cog.last_refresh_request = float("-inf")
+    await BuildCog.refreshing.callback(cog, interaction, "equipements")
+    wiki.client.items.assert_awaited_once_with()
+    wiki.enrichment_client.catalog.assert_awaited_once_with("equipements")
+    assert cog.catalogs.latest.items[0].ref == "item:1"
+    assert not cog.catalogs.last_error
+    assert await repository.latest_snapshot("catalog") == canonical(cog.catalogs.latest)
+    interaction.edit_original_response.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -295,20 +345,40 @@ async def test_recovery_does_not_publish_partial_upload(discord_store, catalog):
 
 
 @pytest.mark.asyncio
-async def test_inventory_has_separate_total_and_per_request_budgets(discord_store, monkeypatch):
+@pytest.mark.parametrize("durations,expires", [
+    ((20, 20), False), ((31, 0), True), ((25, 25), True),
+], ids=["lectures-valides", "lecture-expiree", "inventaire-expire"])
+async def test_inventory_has_separate_total_and_per_request_budgets(discord_store, monkeypatch, durations, expires):
     import utils.build.console_repository as storage
+
     channel = discord_store[1]
     channel.guild.filesize_limit = 2048
     repository = await reopen(discord_store)
     descriptor = await repository._write_blob(b"x" * 3000)
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    elapsed = iter(durations)
+
+    def timed_reader(data):
+        async def read():
+            nonlocal now
+            now += next(elapsed)
+            checkpoint = loop.create_future()
+            loop.call_soon(checkpoint.set_result, None)
+            await checkpoint
+            return data
+        return read
+
     for part in descriptor["parts"]:
         item = channel.messages[part["id"]].attachments[0]
-        data = item.data
-        async def slow_read(raw=data):
-            await asyncio.sleep(0.04)
-            return raw
-        item.read = slow_read
-    monkeypatch.setattr(storage, "IO_TIMEOUT", 0.065)
+        item.read = timed_reader(item.data)
+    monkeypatch.setattr(loop, "time", lambda: now)
+    monkeypatch.setattr(storage, "IO_TIMEOUT", 30)
+    monkeypatch.setattr(storage, "INVENTORY_TIMEOUT", 45)
+    if expires:
+        with pytest.raises(TimeoutError):
+            await repository._upload_inventory()
+        return
     inventory, journals = await repository._upload_inventory()
     assert len(inventory) == 2 and len(journals) == 1
 
@@ -345,7 +415,7 @@ async def test_startup_backoff_is_capped_and_stops_after_catalog_commit(monkeypa
         catalogs=SimpleNamespace(latest=None), start_error="archivage indisponible",
     )
     calls = 0
-    async def initialize():
+    async def initialize(**kwargs):
         nonlocal calls
         calls += 1
         if calls == 8:

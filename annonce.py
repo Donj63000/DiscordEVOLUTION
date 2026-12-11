@@ -254,7 +254,7 @@ def parse_mentions(raw: str, guild: discord.Guild) -> list[str]:
     """Accepte: @everyone, @here, <@&id>, @RoleName, RoleName, none/aucune."""
     cleaned = (raw or "").strip()
     if not cleaned:
-        cleaned = ANNOUNCE_DEFAULT_MENTIONS
+        cleaned = ANNONCE_DEFAULT_MENTIONS
 
     lowered = cleaned.strip().lower()
     if lowered in {"aucun", "aucune", "none", "no", "0"}:

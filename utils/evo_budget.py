@@ -179,8 +179,10 @@ class Budget:
         self._unsubmitted: set[str] = set()
         self._release_attempts: dict[str, dict] = {}
 
-    def invalidate(self):
+    def invalidate(self, *, reset_history=False):
         """Je suspends le cache sans verrou, y compris pendant une vérification de leadership."""
+        if reset_history:
+            self.store.reset_history()
         if self._state is not None:
             self._previous = self._state
         self._state = None

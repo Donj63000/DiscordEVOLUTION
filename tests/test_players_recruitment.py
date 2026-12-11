@@ -1,3 +1,6 @@
+import asyncio
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -10,6 +13,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import players
+
+
+@pytest.fixture(autouse=True)
+def isolate_players_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(players, "DATA_FILE", str(tmp_path / "players.json"))
+    monkeypatch.setattr(players, "LEGACY_DATA_FILE", str(tmp_path / "legacy.json"))
 
 
 class DummyChannel:
@@ -27,10 +36,10 @@ class DummyConsoleSnapshot:
         self.id = message_id
         self.pinned = False
 
-    async def pin(self):
+    async def pin(self, *, reason=None):
         self.pinned = True
 
-    async def edit(self, *, content: str):
+    async def edit(self, *, content: str, attachments=None):
         self.content = content
 
 
@@ -52,6 +61,7 @@ class DummyConsoleChannel(DummyChannel):
         super().__init__(name)
         self.id = channel_id
         self.sent_payloads = []
+        self.snapshots = {}
 
     async def pins(self):
         return []
@@ -59,7 +69,12 @@ class DummyConsoleChannel(DummyChannel):
     async def send(self, content: str, file=None):
         self.sent_payloads.append({"content": content, "file": file})
         self.messages.append(content)
-        return DummyConsoleSnapshot(content=content, message_id=len(self.sent_payloads))
+        message = DummyConsoleSnapshot(content=content, message_id=len(self.sent_payloads))
+        self.snapshots[message.id] = message
+        return message
+
+    async def fetch_message(self, message_id):
+        return self.snapshots[message_id]
 
 
 @pytest.mark.asyncio
@@ -79,7 +94,7 @@ async def test_on_member_remove_persists_and_notifies(monkeypatch):
     await cog.on_member_remove(member)
 
     assert "123" not in cog.persos_data
-    cog.dump_data_to_console.assert_awaited_once_with(guild=guild)
+    cog.dump_data_to_console.assert_awaited_once_with(guild=guild, data={})
     assert channel.messages == [
         "Le membre **TestRecruit** a quitté le serveur. Sa fiche a été supprimée."
     ]
@@ -175,3 +190,128 @@ def test_extract_json_from_message_parses_valid_json_block():
     )
 
     assert result == {"123": {"discord_name": "Alice", "main": "Iop", "mules": []}}
+
+
+def stored_player(name):
+    return {"discord_name": name, "main": name, "mules": []}
+
+
+def player_snapshot(bot, identifier, payload):
+    return SimpleNamespace(
+        id=identifier, created_at=datetime.fromtimestamp(identifier, tz=timezone.utc),
+        content=f"{players.PLAYERS_MARKER}\n```json\n{json.dumps(payload)}\n```",
+        author=bot.user, attachments=[], pinned=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("older_message", [False, True], ids=["cache-local", "historique-console"])
+async def test_empty_snapshot_wins_after_last_player_leaves(monkeypatch, older_message):
+    bot = SimpleNamespace(user=object(), wait_until_ready=AsyncMock())
+    old = {"41": stored_player("Ancien")}
+    players.sauvegarder_donnees(old)
+    latest = player_snapshot(bot, 11, {})
+    messages = [latest, player_snapshot(bot, 10, old)] if older_message else [latest]
+    channel = SimpleNamespace(id=21, pins=AsyncMock(return_value=messages))
+    monkeypatch.setattr(players, "fetch_channel_history", AsyncMock(return_value=messages))
+    cog = players.PlayersCog(bot)
+    monkeypatch.setattr(cog, "_resolve_console_channel", AsyncMock(return_value=channel))
+    await cog.initialize_data()
+    assert (cog.persos_data, cog.console_message_id) == ({}, latest.id)
+
+
+@pytest.mark.asyncio
+async def test_registration_preserves_existing_discord_owner():
+    cog = players.PlayersCog(MagicMock())
+    cog.initialized = True
+    cog.persos_data = {"41": {**stored_player("Alice"), "mules": ["Soin"]}}
+    cog.dump_data_to_console = AsyncMock()
+    await cog.auto_register_member(42, "Alice-Retro", "Iop")
+    assert cog.persos_data.get("41") == {**stored_player("Alice"), "mules": ["Soin"]}
+    assert cog.persos_data["42"]["mules"] == []
+
+
+@pytest.mark.asyncio
+async def test_mule_command_reports_unavailable_console():
+    cog = players.PlayersCog(SimpleNamespace(guilds=[]))
+    cog.initialized = True
+    cog._resolve_console_channel = AsyncMock(return_value=None)
+    ctx = SimpleNamespace(author=SimpleNamespace(id=42, display_name="Ari"), guild=None, send=AsyncMock())
+    await cog.membre_addmule.callback(cog, ctx, nom_mule="Soin")
+    responses = [call.args[0].casefold() for call in ctx.send.await_args_list]
+    assert any("console" in text or "sauvegarde" in text or "impossible" in text for text in responses)
+    assert all("a été ajoutée" not in text for text in responses)
+
+
+@pytest.mark.asyncio
+async def test_failed_player_attachment_preserves_restart_snapshot(monkeypatch):
+    bot = SimpleNamespace(user=object(), wait_until_ready=AsyncMock())
+    old = {"41": stored_player("Avant")}
+    previous = player_snapshot(bot, 10, old)
+    history = [previous]
+
+    async def delete_previous():
+        history.remove(previous)
+
+    previous.delete = delete_previous
+    previous.edit = AsyncMock(side_effect=OSError("édition refusée"))
+    channel = SimpleNamespace(id=21, pins=AsyncMock(return_value=history), send=AsyncMock(side_effect=OSError("envoi refusé")))
+    monkeypatch.setattr(players, "fetch_channel_history", AsyncMock(return_value=history))
+    cog = players.PlayersCog(bot)
+    cog._resolve_console_channel = AsyncMock(return_value=channel)
+    cog._get_console_snapshot = AsyncMock(return_value=previous)
+    channel.fetch_message = AsyncMock(return_value=previous)
+    cog.persos_data = {str(i): stored_player(f"Profil-{i}") for i in range(50)}
+    try:
+        await cog.dump_data_to_console()
+    except players.PlayerPersistenceError:
+        pass
+    restarted = players.PlayersCog(bot)
+    restarted._resolve_console_channel = AsyncMock(return_value=channel)
+    await restarted.initialize_data()
+    assert restarted.persos_data == old
+
+@pytest.mark.asyncio
+async def test_refused_history_never_bootstraps_from_local_cache(monkeypatch):
+    old = {"41": stored_player("Local")}
+    players.sauvegarder_donnees(old)
+    channel = SimpleNamespace(id=20, pins=AsyncMock(return_value=[]), send=AsyncMock())
+    cog = players.PlayersCog(SimpleNamespace(wait_until_ready=AsyncMock(), user=object()))
+    cog._resolve_console_channel = AsyncMock(return_value=channel)
+    monkeypatch.setattr(players, "fetch_channel_history", AsyncMock(side_effect=OSError("lecture refusée")))
+    with pytest.raises(players.PlayerPersistenceError):
+        await cog.change_mule(42, "Ari", "Soin", add=True)
+    assert not cog.initialized
+    assert not cog.persos_data
+    channel.send.assert_not_awaited()
+    assert players.charger_donnees() == old
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_recruits_remain_unassigned():
+    cog = players.PlayersCog(MagicMock())
+    cog.initialized = True
+    cog.persos_data = {"recrue_lune": stored_player("Lune"), "recrue_rouge": stored_player("Rouge")}
+    cog.dump_data_to_console = AsyncMock()
+    await cog.auto_register_member(42, "Lune-Rouge", "Cra")
+    assert set(cog.persos_data) == {"42", "recrue_lune", "recrue_rouge"}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_mules_visible_only_after_commit():
+    cog = players.PlayersCog(MagicMock())
+    cog.initialized = True
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def write(**kwargs):
+        entered.set()
+        await resume.wait()
+
+    cog.dump_data_to_console = write
+    first = asyncio.create_task(cog.change_mule(42, "Ari", "Soin", add=True))
+    await asyncio.wait_for(entered.wait(), 2)
+    second = asyncio.create_task(cog.change_mule(42, "Ari", "Tank", add=True))
+    assert not cog.persos_data
+    resume.set()
+    assert await asyncio.gather(first, second) == [True, True]
+    assert cog.persos_data["42"]["mules"] == ["Soin", "Tank"]

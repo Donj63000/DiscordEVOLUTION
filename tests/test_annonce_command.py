@@ -123,6 +123,11 @@ def test_split_message_for_discord_prefers_newlines():
     assert parts[0].endswith("\n")
 
 
+def test_legacy_empty_mentions_use_configured_default(monkeypatch):
+    monkeypatch.setattr(annonce, "ANNONCE_DEFAULT_MENTIONS", "@here")
+    assert annonce.parse_mentions("  ", DummyGuild([])) == ["@here"]
+
+
 @pytest.mark.asyncio
 async def test_annonce_model_requires_identifier(monkeypatch):
     cog = make_cog(monkeypatch)

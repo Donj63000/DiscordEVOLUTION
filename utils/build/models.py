@@ -49,7 +49,9 @@ class Frozen(BaseModel):
 
 
 def canonical(value) -> str:
-    if isinstance(value, BaseModel):
+    if isinstance(value, Catalog):
+        value = value.snapshot_fields()
+    elif isinstance(value, BaseModel):
         value = value.model_dump(mode="json")
     def encode_nested(obj):
         if isinstance(obj, BaseModel):
@@ -346,6 +348,13 @@ class Catalog(Frozen):
     sets: Annotated[tuple[SetDefinition, ...], Field(max_length=2000)] = ()
     diagnostics: tuple[Annotated[str, Field(max_length=300)], ...] = ()
     audit: Annotated[tuple[CatalogIssue, ...], Field(max_length=200000)] = ()
+
+    def snapshot_fields(self):
+        """Je sérialise les entrées une à une sans dupliquer tout le catalogue."""
+        return {
+            name: getattr(self, name) for name in type(self).model_fields
+            if name != "audit" or self.schema_version != 1
+        }
 
     @model_serializer(mode="wrap")
     def preserve_legacy_snapshot(self, handler):

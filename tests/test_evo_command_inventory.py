@@ -10,7 +10,9 @@ from discord import app_commands
 from slash_commands import SlashCommandsCog
 from test_slash_commands import EVALUATE_ANNOTATION, IS_INSIDE_CLASS, load_command_inventory, slash_bot
 from tests_evo.test_agent_commands import agent
-from utils.evo_commands import _ACTIVITY_ROUTES, _MEMBER, _STAFF, command_inventory, prepare_command, execute_command
+from utils.evo_commands import (
+    _ACTIVITY_ROUTES, _MEMBER, _STAFF, command_inventory, command_schemas, prepare_command, execute_command,
+)
 from utils.evo_config import EvoError
 from utils.evo_native import _MEMBER as NATIVE_MEMBER, _STAFF as NATIVE_STAFF, confirm_native
 from utils.evo_private_flow import cancel_workflows
@@ -38,7 +40,10 @@ async def test_every_installed_command_has_an_adapter_or_an_existing_policy(slas
     cog = SlashCommandsCog(slash_bot)
     cog.register_commands()
     routes = {" ".join(path) for path in cog.routes}
-    assert routes <= _MEMBER | _STAFF | _ACTIVITY_ROUTES
+    from utils.command_policy import MANUAL_STAFF_COMMANDS
+
+    assert routes <= _MEMBER | _STAFF | _ACTIVITY_ROUTES | MANUAL_STAFF_COMMANDS
+    assert not MANUAL_STAFF_COMMANDS.intersection(_MEMBER | _STAFF | _ACTIVITY_ROUTES | NATIVE_STAFF | NATIVE_MEMBER)
     native = {cmd.qualified_name for cmd in slash_bot.tree.walk_commands()
               if isinstance(cmd, app_commands.Command) and cmd.qualified_name not in routes}
     assert native - {"evo"} <= NATIVE_MEMBER | NATIVE_STAFF
@@ -46,6 +51,49 @@ async def test_every_installed_command_has_an_adapter_or_an_existing_policy(slas
     assert {"perco", "organisation", "exo", "enquete", "evo-budget", "evo-oublier", "evo-exo"} <= native
     assert cog.activity_context_menu.name == "Créer une activité"
     cog.cog_unload()
+
+
+@pytest.mark.asyncio
+async def test_staff_can_find_but_never_delegate_manual_announcement_verification(agent):
+    from slash_commands import generic_route
+
+    ctx, _, _ = agent
+
+    @ctx.bot.command(name="annonce-verifier")
+    async def verify(call, announce_id: str, message_id: int):
+        pytest.fail("La vérification de l’annonce doit être lancée directement par le Staff.")
+
+    catalog = ctx.bot.get_cog("SlashCommandsCog")
+    catalog._register_route(generic_route(verify))
+    assert command_inventory(ctx, recherche="annonce-verifier")["total"] == 0
+    ctx.member._roles.append(201)
+    row, = command_inventory(ctx, recherche="annonce-verifier")["commandes"]
+    assert row["commande"] == "/annonce-verifier" and "manuelle" in row["parcours"]
+    assert "annonce-verifier" not in json.dumps(command_schemas(ctx))
+    options = {"commande": "annonce-verifier", "options": ["a", "456"]}
+    with pytest.raises(EvoError):
+        await prepare_command(ctx, "commande_discord", options)
+    with pytest.raises(EvoError):
+        await execute_command(ctx, "commande_discord", {"parametres": options})
+
+
+@pytest.mark.asyncio
+async def test_evo_only_delegates_ordinary_announcement_cancellations(agent):
+    from slash_commands import generic_route
+
+    ctx, _, _ = agent
+    ctx.member._roles.append(201)
+    restrictions = []
+
+    @ctx.bot.command(name="annonce-cancel")
+    async def cancel(call, announce_id: str):
+        restrictions.append(call.slash_values["_evo_cancel_scheduled_only"])
+        await call.send("Annulation traitée.")
+
+    ctx.bot.get_cog("SlashCommandsCog")._register_route(generic_route(cancel))
+    _, plan = await prepare_command(ctx, "commande_discord", {"commande": "annonce-cancel", "options": ["a"]})
+    await execute_command(ctx, "commande_discord", plan)
+    assert restrictions == [True]
 
 
 @pytest.mark.asyncio

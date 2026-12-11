@@ -3,6 +3,9 @@ import os
 import sys
 import types
 from itertools import count
+from unittest.mock import AsyncMock
+
+import pytest
 
 # Insert repo root in path
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -40,7 +43,7 @@ class _Message:
         if content is not None:
             self.content = content
         if attachments is not None:
-            self.attachments = list(attachments)
+            self.attachments = [_Attachment(f.filename, f.fp.read()) if hasattr(f, "fp") else f for f in attachments]
 
     async def delete(self):
         self.deleted = True
@@ -134,6 +137,43 @@ class _Bot:
         return [self._channel]
 
 
+@pytest.mark.asyncio
+async def test_stats_recover_channel_before_first_flush(monkeypatch, tmp_path):
+    import stats
+
+    channel = _Channel()
+    bot = _Bot(channel)
+    bot.wait_until_ready = AsyncMock()
+    assert await StatsStore(bot).save({"messages": {"total": 73}})
+    guild = bot.guilds.pop()
+    retrying, available = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_channel(_delay):
+        retrying.set()
+        await available.wait()
+
+    monkeypatch.setattr(stats.asyncio, "sleep", wait_for_channel)
+    monkeypatch.setattr(stats, "DATA_FILE", tmp_path / "stats.json")
+    cog = stats.StatsCog(bot)
+    monkeypatch.setattr(cog.save_loop, "start", lambda: None)
+    await cog.cog_load()
+    try:
+        await asyncio.wait_for(retrying.wait(), 2)
+        assert not cog.initialized
+        message = types.SimpleNamespace(
+            id=3, author=types.SimpleNamespace(bot=False, roles=[], id=7, name="Ari"),
+            channel=channel, guild=None, content="Bonjour",
+        )
+        pending = asyncio.create_task(cog.on_message(message))
+    finally:
+        bot.guilds.append(guild)
+        available.set()
+        await cog._init_task
+    await pending
+    await cog.save_stats_data()
+    assert (await StatsStore(bot).load())["messages"]["total"] == 74
+
+
 def test_stats_store_save_and_load(tmp_path, monkeypatch):
     monkeypatch.delenv("STATS_PIN_MESSAGES", raising=False)
     monkeypatch.delenv("CONSOLE_PIN_SNAPSHOTS", raising=False)
@@ -198,6 +238,108 @@ def test_stats_store_edits_existing_file_snapshot(tmp_path, monkeypatch):
         assert chan._messages[0] is first_message
         assert first_message.deleted is False
         assert first_message.attachments[0].filename == "stats_data.json"
+        assert loop.run_until_complete(StatsStore(bot).load()) == second_payload
     finally:
         loop.close()
         asyncio.set_event_loop(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [20, 2200], ids=["texte", "piece-jointe"])
+async def test_last_snapshot_survives_rejected_replacement(size, monkeypatch):
+    channel = _Channel()
+    bot = _Bot(channel)
+    store = StatsStore(bot)
+    old = {"value": "avant"}
+    if not await store.save(old):
+        pytest.fail("La préparation de la sauvegarde témoin a échoué")
+    previous = channel._messages[0]
+
+    async def delete():
+        channel._messages.remove(previous)
+
+    monkeypatch.setattr(previous, "delete", delete)
+    monkeypatch.setattr(previous, "edit", AsyncMock(side_effect=OSError("édition refusée")))
+    monkeypatch.setattr(channel, "send", AsyncMock(side_effect=OSError("envoi refusé")))
+    if await store.save({"value": "x" * size}):
+        pytest.fail("La sauvegarde a annoncé un succès après le refus du transport")
+    assert await StatsStore(bot).load() == old
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True], ids=["envoi", "edition"])
+async def test_lost_ack_reconciles_exact_remote_content(monkeypatch, existing):
+    channel = _Channel()
+    bot = _Bot(channel)
+    store = StatsStore(bot)
+    if existing:
+        assert await store.save({"avant": True})
+        write = channel._messages[0].edit
+    else:
+        write = channel.send
+
+    async def lose_ack(*args, **kwargs):
+        await write(*args, **kwargs)
+        raise TimeoutError("Réponse Discord perdue")
+
+    monkeypatch.setattr(channel._messages[0] if existing else channel,
+                        "edit" if existing else "send", lose_ack)
+    payload = {"nouveau": "lune"}
+    assert await store.save(payload)
+    assert len(channel._messages) == 1
+    assert await StatsStore(bot).load() == payload
+
+
+@pytest.mark.asyncio
+async def test_previous_snapshot_survives_unpinnable_replacement(monkeypatch):
+    monkeypatch.setenv("STATS_PIN_MESSAGES", "1")
+    channel = _Channel()
+    bot = _Bot(channel)
+    store = StatsStore(bot)
+    assert await store.save({"avant": True})
+    original = channel._messages[0]
+    monkeypatch.setattr(original, "edit", AsyncMock(side_effect=OSError()))
+    monkeypatch.setattr(_Message, "pin", AsyncMock(side_effect=OSError()))
+    assert not await store.save({"apres": True})
+    assert not original.deleted
+    assert original.pinned
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_stores_share_one_snapshot(monkeypatch):
+    channel = _Channel()
+    bot = _Bot(channel)
+    send = channel.send
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_before_write(*args, **kwargs):
+        started.set()
+        await resume.wait()
+        return await send(*args, **kwargs)
+
+    monkeypatch.setattr(channel, "send", pause_before_write)
+    first = asyncio.create_task(StatsStore(bot).save({"version": 1}))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(StatsStore(bot).save({"version": 2}))
+    await asyncio.sleep(0)
+    resume.set()
+    assert await asyncio.gather(first, second) == [True, True]
+    assert len(channel._messages) == 1
+    assert await StatsStore(bot).load() == {"version": 2}
+
+@pytest.mark.asyncio
+async def test_failed_send_cannot_accept_an_older_matching_snapshot(monkeypatch):
+    channel = _Channel()
+    bot = _Bot(channel)
+    store = StatsStore(bot)
+    assert await store.save({"version": 1})
+    older = channel._messages[0]
+    older.edit = AsyncMock(side_effect=OSError("édition refusée"))
+    older.delete = AsyncMock(side_effect=OSError("suppression refusée"))
+    assert await store.save({"version": 2})
+    latest = channel._messages[0]
+    latest.edit = AsyncMock(side_effect=OSError("édition refusée"))
+    channel.send = AsyncMock(side_effect=OSError("envoi refusé"))
+    assert not await store.save({"version": 1})
+    assert not latest.deleted
+    assert await StatsStore(bot).load() == {"version": 2}

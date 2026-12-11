@@ -25,7 +25,7 @@ PRIVATE_WORKFLOWS = {
     "accueil", "accueil statut", "accueil relance", "accueil reset",
     "membre principal", "membre addmule", "membre delmule", "membre del",
     "profil delete", "stats reset", "stats on", "stats off",
-    "annonce-list", "annonce-cancel", "organisation-sync", "close_sondage", "sondage",
+    "annonce-list", "annonce-cancel", "annonce-verifier", "organisation-sync", "close_sondage", "sondage",
 }
 
 

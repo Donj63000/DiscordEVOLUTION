@@ -1,19 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
-import tempfile
+from copy import deepcopy
+from weakref import WeakValueDictionary
 from datetime import timezone
 from typing import Any, Optional
 
 import discord
 
 from utils.channel_resolver import resolve_text_channel
-from utils.discord_history import fetch_channel_history, fetch_channel_message
+from utils.discord_history import fetch_channel_history
 
 log = logging.getLogger(__name__)
+_WRITE_LOCKS = WeakValueDictionary()
 
 
 def _read_bool_env(name: str, default: bool) -> bool:
@@ -107,23 +111,17 @@ class ConsoleJSONSnapshotStore:
         return False
 
     def _extract_inline_json(self, content: str) -> Optional[dict[str, Any]]:
-        if "```json" not in content:
-            return None
-        try:
-            start = content.index("```json") + len("```json")
-            if start < len(content) and content[start] == "\n":
-                start += 1
-            end = content.find("```", start)
-            if end == -1:
+        fence = "```"
+        _, found, raw = content.partition(f"{fence}json")
+        if found:
+            raw = raw.lstrip()
+            try:
+                data, end = json.JSONDecoder().raw_decode(raw)
+            except ValueError:
+                log.debug("JSON invalide dans le message %s.", self.marker)
                 return None
-            raw_json = content[start:end].strip()
-            if not raw_json:
-                return None
-            data = json.loads(raw_json)
-            if isinstance(data, dict):
+            if isinstance(data, dict) and raw[end:].lstrip().startswith(fence):
                 return data
-        except Exception:
-            log.debug("Failed to parse inline JSON snapshot for marker %s.", self.marker, exc_info=True)
         return None
 
     async def extract_payload(self, message: discord.Message) -> Optional[dict[str, Any]]:
@@ -135,7 +133,7 @@ class ConsoleJSONSnapshotStore:
                 data = json.loads(raw.decode("utf-8"))
                 if isinstance(data, dict):
                     return data
-            except Exception:
+            except (ValueError, UnicodeDecodeError):
                 log.debug("Failed to read JSON attachment %s.", self.filename, exc_info=True)
         content = getattr(message, "content", "") or ""
         return self._extract_inline_json(content)
@@ -159,21 +157,21 @@ class ConsoleJSONSnapshotStore:
             candidates.append(message)
 
         if current_message_id:
-            current = await fetch_channel_message(channel, current_message_id, reason=f"{self.marker}.current")
+            try:
+                current = await channel.fetch_message(current_message_id)
+            except discord.NotFound:
+                current = None
             if current and self._is_snapshot_message(current):
                 add_candidate(current)
 
-        try:
-            pins = await channel.pins()
-        except Exception:
-            pins = []
+        pins = await channel.pins()
         for message in pins:
             if self._is_snapshot_message(message):
                 add_candidate(message)
 
         limit = self._history_limit()
         if limit > 0:
-            history = await fetch_channel_history(channel, limit=limit, reason=f"{self.marker}.history")
+            history = await fetch_channel_history(channel, limit=limit, reason=f"{self.marker}.history", raise_errors=True)
             for message in history:
                 if self._is_snapshot_message(message):
                     add_candidate(message)
@@ -196,16 +194,15 @@ class ConsoleJSONSnapshotStore:
             payload = await self.extract_payload(message)
             if payload is not None:
                 return message, payload
+        if candidates:
+            raise ValueError(f"Aucune sauvegarde lisible dans #console ({self.marker})")
         return None, None
 
     async def _ensure_pinned(self, message: discord.Message) -> None:
         if not self.pin_messages:
             return
-        try:
-            if not getattr(message, "pinned", False):
-                await message.pin(reason=f"Snapshot {self.filename}")
-        except Exception:
-            log.debug("Unable to pin snapshot message for %s.", self.marker, exc_info=True)
+        if not message.pinned:
+            await message.pin(reason=f"Snapshot {self.filename}")
 
     def _dump_payload(self, payload: dict[str, Any]) -> str:
         return json.dumps(payload, indent=4, ensure_ascii=False, sort_keys=True)
@@ -226,65 +223,79 @@ class ConsoleJSONSnapshotStore:
         if target_channel is None:
             return None
 
-        existing, _ = await self.load_latest(
-            channel=target_channel,
-            current_message_id=current_message_id,
-        )
-        data_str = self._dump_payload(payload)
-        header = f"{self.marker} etag:{self._etag(payload)}"
-
-        if len(data_str) < 1900:
-            content = f"{header}\n```json\n{data_str}\n```"
-            try:
-                if existing is not None:
-                    await existing.edit(content=content, attachments=[])
-                    await self._ensure_pinned(existing)
-                    return existing
-                message = await target_channel.send(content)
-                await self._ensure_pinned(message)
-                return message
-            except Exception:
-                log.debug("Inline snapshot save failed for %s; retrying with new message.", self.marker, exc_info=True)
-                if existing is not None:
-                    try:
-                        await existing.delete()
-                    except Exception:
-                        pass
-                message = await target_channel.send(content)
-                await self._ensure_pinned(message)
-                return message
-
-        tmp = tempfile.NamedTemporaryFile(delete=False, mode="w", encoding="utf-8", suffix=".json")
-        try:
-            tmp.write(data_str)
-            tmp.flush()
-            tmp.close()
-            if existing is not None:
-                try:
-                    await existing.edit(
-                        content=f"{header} (fichier)",
-                        attachments=[discord.File(tmp.name, filename=self.filename)],
-                    )
-                    await self._ensure_pinned(existing)
-                    return existing
-                except Exception:
-                    log.debug(
-                        "File snapshot edit failed for %s; retrying with new message.",
-                        self.marker,
-                        exc_info=True,
-                    )
-                    try:
-                        await existing.delete()
-                    except Exception:
-                        pass
-            message = await target_channel.send(
-                f"{header} (fichier)",
-                file=discord.File(tmp.name, filename=self.filename),
+        payload = deepcopy(payload)
+        key = (asyncio.get_running_loop(), target_channel.id, self.marker)
+        lock = _WRITE_LOCKS.setdefault(key, asyncio.Lock())
+        async with lock:
+            existing, previous = await self.load_latest(
+                channel=target_channel, current_message_id=current_message_id,
             )
-            await self._ensure_pinned(message)
-            return message
-        finally:
+            if existing is not None and previous == payload:
+                await self._ensure_pinned(existing)
+                return existing
+            return await self.replace(target_channel, existing, payload)
+
+    async def replace(self, channel, existing, payload: dict[str, Any]) -> discord.Message:
+        """Je conserve la génération précédente jusqu'à confirmation du remplacement."""
+        body = self._dump_payload(payload)
+        header = f"{self.marker} etag:{self._etag(payload)}"
+        content = f"{header}\n```json\n{body}\n```"
+        attached = len(content.encode("utf-16-le")) // 2 > 2000 or "```" in body
+        if attached:
+            content = f"{header} (fichier)"
+
+        async def write(*, edit):
+            file = discord.File(io.BytesIO(body.encode("utf-8")), filename=self.filename) if attached else None
             try:
-                os.remove(tmp.name)
-            except OSError:
-                pass
+                if edit:
+                    return await existing.edit(content=content, attachments=[file] if file else [])
+                if file:
+                    return await channel.send(content, file=file)
+                return await channel.send(content)
+            finally:
+                if file:
+                    file.close()
+
+        async def verified(message):
+            remote = await channel.fetch_message(message.id)
+            if not self._is_snapshot_message(remote) or await self.extract_payload(remote) != payload:
+                raise ValueError(f"Sauvegarde illisible dans #console ({self.marker})")
+            return remote
+
+        if existing is not None:
+            await self._ensure_pinned(existing)
+            try:
+                edited = await write(edit=True)
+            except Exception:
+                log.debug("Édition incertaine pour %s, relecture du message.", self.marker, exc_info=True)
+                try:
+                    remote = await channel.fetch_message(existing.id)
+                except discord.NotFound:
+                    remote = None
+                if remote is not None and await self.extract_payload(remote) == payload:
+                    await self._ensure_pinned(remote)
+                    return remote
+            else:
+                message = edited or existing
+                await self._ensure_pinned(message)
+                return message
+        try:
+            replacement = await write(edit=False)
+        except Exception:
+            log.debug("Envoi incertain pour %s, recherche du contenu publié.", self.marker, exc_info=True)
+            for candidate in await self._candidate_messages(channel):
+                if existing is not None and candidate.id <= existing.id:
+                    continue
+                if await self.extract_payload(candidate) == payload:
+                    replacement = candidate
+                    break
+            else:
+                raise
+        replacement = await verified(replacement)
+        await self._ensure_pinned(replacement)
+        if existing is not None and existing.id != replacement.id:
+            try:
+                await existing.delete()
+            except (discord.HTTPException, OSError):
+                log.warning("Ancienne sauvegarde %s conservée pour %s.", existing.id, self.marker)
+        return replacement

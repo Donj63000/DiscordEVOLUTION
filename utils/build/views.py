@@ -50,33 +50,45 @@ class OwnerView(discord.ui.View):
         super().stop()
 
     async def on_error(self, interaction, error, item):
-        self.busy = False
         await self.cog.error(interaction, error)
 
 
-class ConfirmView(OwnerView):
+class DecisionView(OwnerView):
+    async def accept_click(self, interaction):
+        if self.busy or self.is_finished():
+            await interaction.response.send_message(
+                "Cette confirmation est déjà en cours ou terminée.", ephemeral=True,
+            )
+            return False
+        self.busy = True
+        return True
+
+class ConfirmView(DecisionView):
     def __init__(self, cog, actor, preview):
         self.preview = preview
         super().__init__(cog, actor)
 
     @discord.ui.button(label="Confirmer et enregistrer", style=discord.ButtonStyle.success)
     async def confirm(self, interaction, button):
-        if self.busy:
-            await interaction.response.send_message("Confirmation déjà en cours.", ephemeral=True)
+        if not await self.accept_click(interaction):
             return
-        self.busy = True
-        await interaction.response.defer(ephemeral=True)
-        result = await self.cog.service.apply(self.actor, self.preview, self.operation)
-        self.stop()
-        await self.cog.show(interaction, *result)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            result = await self.cog.service.apply(self.actor, self.preview, self.operation)
+            self.stop()
+            await self.cog.show(interaction, *result)
+        finally:
+            self.busy = False
 
     @discord.ui.button(label="Annuler", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction, button):
+        if not await self.accept_click(interaction):
+            return
         self.stop()
         await interaction.response.edit_message(content="Proposition annulée. Aucun changement enregistré.", embed=None, view=None)
 
 
-class ActionConfirm(OwnerView):
+class ActionConfirm(DecisionView):
     def __init__(self, cog, actor, callback, label="Confirmer"):
         self.callback = callback
         super().__init__(cog, actor)
@@ -84,16 +96,19 @@ class ActionConfirm(OwnerView):
 
     @discord.ui.button(label="Confirmer", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
-        if self.busy:
-            await interaction.response.send_message("Confirmation déjà en cours.", ephemeral=True)
+        if not await self.accept_click(interaction):
             return
-        self.busy = True
-        await interaction.response.defer(ephemeral=True)
-        await self.callback(interaction, self.operation)
-        self.stop()
+        try:
+            await interaction.response.defer(ephemeral=True)
+            await self.callback(interaction, self.operation)
+            self.stop()
+        finally:
+            self.busy = False
 
     @discord.ui.button(label="Annuler", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction, button):
+        if not await self.accept_click(interaction):
+            return
         self.stop()
         await interaction.response.edit_message(content="Action annulée.", embed=None, view=None)
 

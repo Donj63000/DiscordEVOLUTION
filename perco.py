@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Optional
 
 import discord
@@ -89,10 +89,15 @@ class PercoState:
     console_message_id: Optional[int] = None
 
 
+class PercoUnavailable(RuntimeError):
+    """Le dernier état des percepteurs ne peut pas être vérifié."""
+
+
 class PercoCog(commands.Cog):
     """Permet de consulter et mettre à jour le statut des percepteurs."""
 
     def __init__(self, bot: commands.Bot) -> None:
+        self._write_locks = {}
         self.bot = bot
         self.states: Dict[int, PercoState] = {}
         self._load_task: Optional[asyncio.Task] = None
@@ -108,18 +113,14 @@ class PercoCog(commands.Cog):
         try:
             await self.bot.wait_until_ready()
             for guild in self.bot.guilds:
-                await self._load_guild_status(guild)
+                await self._ensure_state(guild)
         except asyncio.CancelledError:
             pass
         except Exception as exc:  # pragma: no cover - simple log
             log.warning("Chargement initial du statut perco échoué: %s", exc, exc_info=True)
 
     async def _load_guild_status(self, guild: discord.Guild) -> PercoState:
-        state = self.states.get(guild.id)
-        if state is None:
-            state = PercoState()
-            self.states[guild.id] = state
-
+        state = PercoState()
         channel = resolve_text_channel(
             guild,
             id_env="CHANNEL_CONSOLE_ID",
@@ -132,13 +133,16 @@ class PercoCog(commands.Cog):
                 CONSOLE_CHANNEL_FALLBACK,
                 guild.name,
             )
-            return state
+            raise PercoUnavailable("Le statut des percepteurs est indisponible dans #console.")
 
         limit = max(
             int(os.getenv("PERCO_HISTORY_LIMIT", os.getenv("CONSOLE_HISTORY_LIMIT", "200"))),
             0,
         )
-        messages = await fetch_channel_history(channel, limit=limit, reason="perco.console")
+        try:
+            messages = await fetch_channel_history(channel, limit=limit, reason="perco.console", raise_errors=True)
+        except (discord.HTTPException, OSError) as exc:
+            raise PercoUnavailable("Impossible de lire le statut des percepteurs dans #console.") from exc
         for msg in messages:
             if msg.author == self.bot.user and msg.content.startswith(PERCO_TAG):
                 payload = self._extract_payload(msg.content)
@@ -170,13 +174,10 @@ class PercoCog(commands.Cog):
             return None
 
     async def _ensure_state(self, guild: discord.Guild) -> PercoState:
-        state = self.states.get(guild.id)
-        if state is None:
-            state = PercoState()
-            self.states[guild.id] = state
-            await self._load_guild_status(guild)
-            state = self.states[guild.id]
-        return state
+        async with self._write_locks.setdefault(guild.id, asyncio.Lock()):
+            if guild.id not in self.states:
+                self.states[guild.id] = await self._load_guild_status(guild)
+            return self.states[guild.id]
 
     def _is_staff(self, user: discord.abc.User) -> bool:
         if isinstance(user, discord.Member):
@@ -190,25 +191,19 @@ class PercoCog(commands.Cog):
         user: discord.abc.User,
         new_status: str,
     ) -> tuple[discord.Embed, list[str]]:
-        state.status = new_status
-        state.updated_by = getattr(user, "id", None)
-        state.updated_at = int(time.time())
-
-        announced_channel = await self._announce_status(guild, state)
-        stored_channel = await self._store_status(guild, state)
-        embed = self._build_status_embed(guild, state)
-
-        notes: list[str] = []
-        if announced_channel:
-            notes.append(f"Annonce publiée dans {announced_channel.mention}.")
-        else:
-            notes.append("Impossible de publier l'annonce (voir logs).")
-        if stored_channel:
-            notes.append(f"Statut sauvegardé dans {stored_channel.mention}.")
-        else:
-            notes.append("Statut non sauvegardé dans #console.")
-
-        return embed, notes
+        async with self._write_locks.setdefault(guild.id, asyncio.Lock()):
+            if state.status == new_status:
+                return self._build_status_embed(guild, state), ["Ce statut est déjà enregistré."]
+            proposed = replace(state, status=new_status, updated_by=getattr(user, "id", None),
+                               updated_at=int(time.time()))
+            stored_channel = await self._store_status(guild, proposed)
+            if stored_channel is None:
+                return self._build_status_embed(guild, state), ["Statut non sauvegardé dans #console."]
+            state.status, state.updated_by, state.updated_at = proposed.status, proposed.updated_by, proposed.updated_at
+            state.console_message_id = proposed.console_message_id
+            announced = await self._announce_status(guild, state)
+            note = f"Annonce publiée dans {announced.mention}." if announced else "Impossible de publier l'annonce (voir logs)."
+            return self._build_status_embed(guild, state), [f"Statut sauvegardé dans {stored_channel.mention}.", note]
 
     def _build_status_embed(self, guild: discord.Guild, state: PercoState) -> discord.Embed:
         config = STATUS_CONFIG.get(state.status, STATUS_CONFIG["good"])
@@ -325,7 +320,7 @@ class PercoCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
-        await self._load_guild_status(guild)
+        await self._ensure_state(guild)
 
     @app_commands.command(name="perco", description="Voir le statut des percepteurs ; le Staff peut le modifier.")
     @app_commands.guild_only()
@@ -362,12 +357,12 @@ class PercoCog(commands.Cog):
             return
 
         await interaction.response.defer(thinking=True, ephemeral=etat is not None)
-        state = await self._ensure_state(guild)
+        try:
+            state = await self._ensure_state(guild)
+        except PercoUnavailable as exc:
+            return await interaction.followup.send(str(exc), ephemeral=True)
         if etat is None:
             await interaction.followup.send(embed=self._build_status_embed(guild, state))
-            return
-        if etat.value == state.status:
-            await interaction.followup.send("Ce statut est déjà enregistré.", ephemeral=True)
             return
         embed, notes = await self._apply_status_update(guild, state, interaction.user, etat.value)
         await interaction.followup.send("\n".join(notes), embed=embed, ephemeral=True)
@@ -379,7 +374,10 @@ class PercoCog(commands.Cog):
             await ctx.reply("Cette commande doit être utilisée dans un serveur.")
             return
 
-        state = await self._ensure_state(guild)
+        try:
+            state = await self._ensure_state(guild)
+        except PercoUnavailable as exc:
+            return await ctx.reply(str(exc))
 
         if etat is None:
             embed = self._build_status_embed(guild, state)
@@ -393,10 +391,6 @@ class PercoCog(commands.Cog):
         new_status = etat.lower()
         if new_status not in STATUS_CONFIG:
             await ctx.reply("Statut inconnu. Choisissez `good` ou `full`.")
-            return
-
-        if new_status == state.status:
-            await ctx.reply(f"Le statut des percepteurs est déjà `{new_status}`.")
             return
 
         embed, notes = await self._apply_status_update(guild, state, ctx.author, new_status)

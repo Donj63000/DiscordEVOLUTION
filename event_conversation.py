@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -54,11 +55,12 @@ def _ensure_utils() -> None:
 
 
 _ensure_utils()
-from discord.ext import commands, tasks
+from discord.ext import commands
 from utils.slash_support import delete_invocation_message, notify_private_workflow
 from zoneinfo import ZoneInfo
 
 from models import EventData
+from models.event_data import event_capacity
 from utils.console_store import ConsoleStore
 from utils.storage import EventStore
 from utils.datetime_utils import parse_french_datetime
@@ -125,17 +127,20 @@ class EventDraft:
             dt = raw
         else:
             try:
-                dt = datetime.strptime(raw, "%d/%m/%Y %H:%M")
+                dt = datetime.fromisoformat(raw.strip())
             except ValueError:
-                dt = dateparser.parse(
-                    raw,
-                    languages=["fr"],
-                    settings={
-                        "TIMEZONE": str(LOCAL_TZ),
-                        "RETURN_AS_TIMEZONE_AWARE": True,
-                        "PREFER_DATES_FROM": "future",
-                    },
-                )
+                try:
+                    dt = datetime.strptime(raw, "%d/%m/%Y %H:%M")
+                except ValueError:
+                    dt = dateparser.parse(
+                        raw,
+                        languages=["fr"],
+                        settings={
+                            "TIMEZONE": str(LOCAL_TZ),
+                            "RETURN_AS_TIMEZONE_AWARE": True,
+                            "PREFER_DATES_FROM": "future",
+                        },
+                    )
         if dt is None:
             return None
         if dt.tzinfo is None:
@@ -159,7 +164,7 @@ class EventDraft:
             start_time=start,
             end_time=end,
             location=str(obj["location"]) if obj.get("location") else None,
-            max_slots=int(obj["max_slots"]) if obj.get("max_slots") is not None else None,
+            max_slots=event_capacity(obj.get("max_slots")),
             dungeon_name=str(obj.get("dungeon_name") or "Donjon"),
         )
 
@@ -225,43 +230,76 @@ class RSVPView(discord.ui.View):
         self.parent = parent_cog
         self.store_data = store_data
         self._going: set[int] = set(store_data.get("going", []))
+        self._lock = asyncio.Lock()
+        self._active = True
+        self._uncertain = False
 
     @discord.ui.button(label="Je participe ✅", style=discord.ButtonStyle.success, custom_id="rsvp_yes")
     async def rsvp_yes(self, itx: discord.Interaction, button: discord.ui.Button):
-        if (
-            self.max_slots
-            and len(self._going) >= self.max_slots
-            and itx.user.id not in self._going
-        ):
-            return await itx.response.send_message("Désolé, il n’y a plus de place !", ephemeral=True)
-
-        try:
-            await itx.user.add_roles(self.role, reason="Inscription événement")
-        except discord.Forbidden:
-            return await itx.response.send_message("Je n'ai pas la permission d'ajouter le rôle.", ephemeral=True)
-
-        self._going.add(itx.user.id)
-        self.store_data["going"] = list(self._going)
-        if self.parent.console:
-            await self.parent.console.upsert(self.store_data)
-        await self.parent._persist_store_data(self.store_data)
-
-        await itx.response.send_message("✅ Inscription enregistrée !", ephemeral=True)
+        await self._change(itx, True)
 
     @discord.ui.button(label="Me désinscrire ❌", style=discord.ButtonStyle.danger, custom_id="rsvp_no")
     async def rsvp_no(self, itx: discord.Interaction, button: discord.ui.Button):
-        try:
-            await itx.user.remove_roles(self.role, reason="Désinscription événement")
-        except discord.Forbidden:
-            pass
+        await self._change(itx, False)
 
-        self._going.discard(itx.user.id)
-        self.store_data["going"] = list(self._going)
-        if self.parent.console:
-            await self.parent.console.upsert(self.store_data)
-        await self.parent._persist_store_data(self.store_data)
-
-        await itx.response.send_message("Désinscription effectuée.", ephemeral=True)
+    async def _change(self, itx, joining):
+        await itx.response.defer(ephemeral=True, thinking=True)
+        async def respond(text):
+            await itx.edit_original_response(content=text)
+        async with self._lock:
+            user_id = itx.user.id
+            if not self._active:
+                return await respond("Les inscriptions à cet événement sont fermées.")
+            if self._uncertain:
+                try:
+                    state = await self.parent.store.load()
+                    event = state["events"].get(str(self.store_data["event_id"]))
+                    if event is None:
+                        self._active = False
+                        return await respond("Cet événement n'est plus disponible.")
+                    self._going = set(event.going or ())
+                    self.store_data["going"] = sorted(self._going)
+                    self._uncertain = False
+                except Exception:
+                    return await respond("La sauvegarde reste indisponible. Réessaie plus tard.")
+            if (user_id in self._going) == joining:
+                roles = getattr(itx.user, "roles", None)
+                if roles is not None and (self.role in roles) != joining:
+                    try:
+                        reconcile = itx.user.add_roles if joining else itx.user.remove_roles
+                        await reconcile(self.role, reason="Réconciliation de l'inscription")
+                    except discord.HTTPException:
+                        return await respond("Discord n'a pas confirmé la mise à jour du rôle.")
+                return await respond("Votre inscription est déjà à jour.")
+            if joining and self.max_slots and len(self._going) >= self.max_slots:
+                return await respond("Désolé, il n’y a plus de place !")
+            apply_role = itx.user.add_roles if joining else itx.user.remove_roles
+            undo_role = itx.user.remove_roles if joining else itx.user.add_roles
+            try:
+                await apply_role(self.role, reason="Inscription événement" if joining else "Désinscription événement")
+            except discord.Forbidden:
+                return await respond("Discord a refusé la modification du rôle.")
+            going = self._going | {user_id} if joining else self._going - {user_id}
+            candidate = {**self.store_data, "going": sorted(going)}
+            try:
+                await self.parent._persist_store_data(candidate)
+            except Exception:
+                logging.getLogger(__name__).exception("Vérification de la sauvegarde RSVP")
+                try:
+                    state = await self.parent.store.load()
+                    saved = state["events"].get(str(candidate["event_id"]))
+                except Exception:
+                    self._uncertain = True
+                    return await respond("Sauvegarde incertaine. Réessaie après la reprise.")
+                if saved is None or set(saved.going or ()) != going:
+                    try:
+                        await undo_role(self.role, reason="Annulation de la modification non sauvegardée")
+                    except discord.HTTPException:
+                        logging.getLogger(__name__).exception("Réconciliation du rôle événement impossible")
+                    return await respond("Modification non confirmée. Réessaie.")
+            self._going = going
+            self.store_data.update(candidate)
+            await respond("✅ Inscription enregistrée !" if joining else "Désinscription effectuée.")
 
 
 # --------------------------------------------------------------------------- #
@@ -285,31 +323,98 @@ class EventConversationCog(commands.Cog):
         self.console: Optional[ConsoleStore] = None
         self._conversations: Dict[int, List[str]] = {}
         self.log = logging.getLogger(__name__).getChild("EventConversation")
+        self._restore_lock = asyncio.Lock()
+        self._cleanup_lock = asyncio.Lock()
+        self._restored = False
+        self._startup_task = None
+        self._cleanups = {}
+        self._views = {}
+        self._recoveries = {}
+        self._view_retries = {}
 
     # ---------- lifecycle ------------------------------------------------- #
     async def cog_load(self) -> None:
-        self.console = ConsoleStore(self.bot, channel_name=os.getenv("CHANNEL_CONSOLE", "console"))
-        await self.store.connect()
-        data = await self.store.load()
-        self._conversations = {int(k): v for k, v in data.get("conversations", {}).items()}
+        self.console = ConsoleStore(self.bot)
+        self._startup_task = asyncio.create_task(self._start_after_ready())
 
-        restored = False
-        for event_id, event_data in data.get("events", {}).items():
-            rec = self._event_data_to_store_data(event_id, event_data)
-            if rec:
-                await self._restore_view(rec)
-                restored = True
+    async def _start_after_ready(self):
+        await self.bot.wait_until_ready()
+        while not self._restored:
+            await self.on_ready()
+            if not self._restored:
+                await asyncio.sleep(30)
 
-        if restored:
+    @commands.Cog.listener()
+    async def on_ready(self):
+        try:
+            await self._restore_once()
+        except Exception:
+            self.log.exception("Restauration des événements suspendue, une nouvelle tentative est possible.")
+
+    async def _restore_once(self):
+        async with self._restore_lock:
+            if self._restored:
+                return
+            await self.store.connect()
+            await self.store.load()
+            if not self.store.metadata.get("legacy_imported"):
+                channel = await self.store._channel()
+                legacy = await self.console.load_all(channel)
+                missing = {
+                    str(key): self._store_data_to_event(rec) for key, rec in legacy.items()
+                    if str(key) not in self.store.events
+                }
+                await self.store.import_legacy(missing)
+            self._conversations = {int(k): list(v) for k, v in self.store.conversations.items()}
+            for key, operation in list(self.store.metadata.items()):
+                if key.startswith("creation:"):
+                    operation_key = key.removeprefix("creation:")
+                    try:
+                        await self._recover_creation(operation_key, operation)
+                    except Exception:
+                        self.log.exception("Compensation différée pour l'opération %s", operation_key)
+                        self._retry_recovery(operation_key, operation)
+            for event_id, event in list(self.store.events.items()):
+                rec = self._event_data_to_store_data(event_id, event)
+                if rec:
+                    try:
+                        await self._restore_view(rec)
+                    except (discord.HTTPException, RuntimeError):
+                        self.log.exception("Restauration différée pour l'événement %s", event_id)
+                        self._retry_view(event_id)
+            self._restored = True
+            self.log.debug("Restauration des événements terminée.")
+
+    async def cog_unload(self):
+        tasks = [task for task in [self._startup_task, *self._cleanups.values(),
+                                   *self._recoveries.values(), *self._view_retries.values()] if task]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for view in self._views.values():
+            view.stop()
+        await self.store.close()
+
+    def _retry_view(self, event_id):
+        if event_id in self._view_retries:
             return
 
-        chan = await self.console._channel()
-        if chan is None:
-            return
+        async def retry():
+            while True:
+                await asyncio.sleep(60)
+                event = self.store.events.get(str(event_id))
+                if event is None:
+                    return
+                try:
+                    await self._restore_view(self._event_data_to_store_data(event_id, event))
+                    return
+                except (discord.HTTPException, RuntimeError):
+                    self.log.exception("Vue événementielle en attente : %s", event_id)
 
-        records = await self.console.load_all()
-        for rec in records.values():
-            await self._restore_view(rec)
+        task = asyncio.create_task(retry())
+        self._view_retries[event_id] = task
+        task.add_done_callback(lambda completed: self._view_retries.pop(event_id, None))
 
     # --------------------------------------------------------------------- #
     # Commande !event                                                       #
@@ -320,6 +425,12 @@ class EventConversationCog(commands.Cog):
         """Workflow DM pour créer un événement."""
         if ctx.guild is None:
             return await ctx.reply("Cette commande doit être utilisée dans un serveur.")
+        if self._startup_task is not None and not self._restored:
+            try:
+                await self._restore_once()
+            except Exception:
+                self.log.exception("Initialisation impossible avant la création d'un événement.")
+                return await ctx.reply("La sauvegarde des événements est indisponible. Réessaie plus tard.")
 
         try:
             await delete_invocation_message(ctx, delay=0)
@@ -407,146 +518,206 @@ class EventConversationCog(commands.Cog):
 
             guild: discord.Guild = ctx.guild  # type: ignore[assignment]
 
-            role = None
-            private_channel = None
-            scheduled_event = None
-            announce_channel = None
-            cleanup_needed = False
-            try:
-                # --- création rôle + salon privés ---------------------------- #
-                role = await self._create_event_role(guild, draft)
-                private_channel = await self._create_event_channel(guild, draft, role)
-
-                # --- Guild Scheduled Event ----------------------------------- #
-                try:
-                    scheduled_event = await guild.create_scheduled_event(
-                        name=draft.name,
-                        description=draft.description,
-                        start_time=draft.start_time,
-                        end_time=draft.end_time,
-                        entity_type=discord.EntityType.external,
-                        location=draft.location or private_channel.jump_url,
-                        privacy_level=discord.PrivacyLevel.guild_only,
-                    )
-                except discord.HTTPException as exc:
-                    cleanup_needed = True
-                    self.log.error("create_scheduled_event: %s", exc.text)
-                    await dm.send(f"❌ Impossible de créer l’événement : {exc.text}")
-                    return
-
-                # --- annonce publique --------------------------------------- #
-                announce_channel = resolve_text_channel(
-                    guild,
-                    id_env="ORGANISATION_CHANNEL_ID",
-                    name_env="ORGANISATION_CHANNEL_NAME",
-                    default_name=self.announce_channel_name,
-                )
-                if announce_channel is None:
-                    cleanup_needed = True
-                    await dm.send(
-                        f"❌ Canal #{self.announce_channel_name} introuvable."
-                    )
-                    return
-            except Exception as exc:
-                cleanup_needed = True
-                self.log.exception("Failed to setup event resources: %s", exc)
-                await dm.send("❌ Impossible de préparer l’événement.")
-                return
-            finally:
-                if cleanup_needed:
-                    self.log.debug("Starting cleanup for event resources.")
-                    if scheduled_event is not None:
-                        try:
-                            await scheduled_event.delete()
-                            self.log.debug("Scheduled event deleted during cleanup.")
-                        except discord.HTTPException as exc:
-                            self.log.error(
-                                "Failed to delete scheduled event during cleanup: %s", exc.text
-                            )
-                    if private_channel is not None:
-                        try:
-                            await private_channel.delete(
-                                reason="Cleanup échec création événement"
-                            )
-                            self.log.debug("Private channel deleted during cleanup.")
-                        except discord.HTTPException as exc:
-                            self.log.error(
-                                "Failed to delete private channel during cleanup: %s", exc.text
-                            )
-                    if role is not None:
-                        try:
-                            await role.delete(
-                                reason="Cleanup échec création événement"
-                            )
-                            self.log.debug("Role deleted during cleanup.")
-                        except discord.HTTPException as exc:
-                            self.log.error(
-                                "Failed to delete role during cleanup: %s", exc.text
-                            )
-                    self.log.debug("Cleanup phase completed.")
-
-            store_data = {
-                "event_id": scheduled_event.id,
-                "message_id": None,  # rempli après send
-                "channel_id": announce_channel.id,
-                "role_id": role.id,
-                "event_channel_id": private_channel.id,
-                "max_slots": draft.max_slots,
-                "dungeon": draft.dungeon_name,
-                "going": [],
-                "ends_at": draft.end_time.isoformat(),
-                "guild_id": guild.id,
-                "title": draft.name,
-                "description": draft.description,
-                "starts_at": draft.start_time.isoformat(),
-                "author_id": ctx.author.id,
-                "timezone": str(LOCAL_TZ),
-                "location": draft.location,
-            }
-            view_rsvp = RSVPView(
-                role, draft.max_slots, parent_cog=self, store_data=store_data
-            )
-
-            announce_msg = await announce_channel.send(
-                embed=draft.to_announce_embed(), view=view_rsvp
-            )
-            store_data["message_id"] = announce_msg.id
-            if self.console:
-                await self.console.upsert(store_data)
-            await self._persist_store_data(store_data)
-
-            await dm.send("✅ Événement créé, salon privé ouvert et annoncé !")
-
-            # --- planifie la suppression rôle + salon ------------------------ #
-            self.bot.loop.create_task(
-                self._schedule_cleanup(
-                    role, private_channel, draft.end_time, scheduled_event.id
-                )
-            )
+            await self._publish_draft(ctx, dm, guild, draft)
         finally:
             self._conversations.pop(ctx.author.id, None)
             await self.store.save_conversation(str(ctx.author.id), None)
 
-    # ------------------------------------------------------------------ #
-    # Helpers create role / channel                                      #
-    # ------------------------------------------------------------------ #
-    async def _create_event_role(self, guild: discord.Guild, draft: EventDraft) -> discord.Role:
+    async def _publish_draft(self, ctx, dm, guild, draft):
+        announce_channel = resolve_text_channel(
+            guild, id_env="ORGANISATION_CHANNEL_ID", name_env="ORGANISATION_CHANNEL_NAME",
+            default_name=self.announce_channel_name,
+        )
+        if announce_channel is None:
+            return await dm.send(f"❌ Canal #{self.announce_channel_name} introuvable.")
+        key = uuid.uuid4().hex
+        operation = {"guild_id": guild.id, "channel_id": announce_channel.id,
+                     "started_at": discord.utils.utcnow().isoformat(), "next": "role_id"}
+        reason = f"Événement Evolution {key}"
+        created = []
+        committed = False
+        writing_event = False
+        view = None
+        awaiting_discord = False
+
+        async def record(kind, resource, next_step):
+            nonlocal awaiting_discord
+            awaiting_discord = False
+            created.append(resource)
+            operation[kind] = resource.id
+            operation["next"] = next_step
+            await self.store.save_operation(key, operation)
+
+        try:
+            await self.store.save_operation(key, operation)
+            awaiting_discord = True
+            role = await self._create_event_role(guild, draft, reason=reason)
+            await record("role_id", role, "event_channel_id")
+            awaiting_discord = True
+            private = await self._create_event_channel(guild, draft, role, reason=reason)
+            await record("event_channel_id", private, "event_id")
+            awaiting_discord = True
+            scheduled = await guild.create_scheduled_event(
+                name=draft.name, description=draft.description, start_time=draft.start_time,
+                end_time=draft.end_time, entity_type=discord.EntityType.external,
+                location=draft.location or private.jump_url, privacy_level=discord.PrivacyLevel.guild_only,
+                reason=reason,
+            )
+            await record("event_id", scheduled, "message_id")
+            data = {
+                **operation, "message_id": None, "max_slots": draft.max_slots,
+                "dungeon": draft.dungeon_name, "going": [], "ends_at": draft.end_time.isoformat(),
+                "title": draft.name, "description": draft.description,
+                "starts_at": draft.start_time.isoformat(), "author_id": ctx.author.id,
+                "timezone": str(LOCAL_TZ), "location": draft.location,
+            }
+            view = RSVPView(role, draft.max_slots, parent_cog=self, store_data=data)
+            view._active = False
+            async with view._lock:
+                embed = draft.to_announce_embed()
+                embed.url = f"https://discord.com/events/{guild.id}/{scheduled.id}"
+                awaiting_discord = True
+                announcement = await announce_channel.send(embed=embed, view=view)
+                await record("message_id", announcement, None)
+                data["message_id"] = announcement.id
+                writing_event = True
+                await self._persist_store_data(data)
+                committed = True
+        except Exception as exc:
+            self.log.exception("Création événementielle interrompue : opération %s", key)
+            if writing_event and not isinstance(exc, (discord.Forbidden, discord.NotFound)):
+                try:
+                    state = await self.store.load()
+                    saved = state["events"].get(str(operation["event_id"]))
+                    committed = saved is not None and saved.announce_message_id == operation["message_id"]
+                except Exception:
+                    if view is not None:
+                        view.stop()
+                    self._retry_recovery(key, operation)
+                    return await dm.send("Résultat de la sauvegarde incertain. Les ressources seront vérifiées à la reprise.")
+            if not committed:
+                if view is not None:
+                    view.stop()
+                refused = isinstance(exc, discord.HTTPException) and 400 <= exc.status < 500
+                if awaiting_discord and not refused:
+                    self._retry_recovery(key, operation)
+                elif await self._delete_created(created):
+                    await self.store.save_operation(key, None)
+                else:
+                    self._retry_recovery(key, operation)
+                return await dm.send("❌ La publication de l’événement a échoué.")
+        self._views[scheduled.id] = view
+        view._active = True
+        self._track_cleanup(role, private, draft.end_time, scheduled.id)
+        try:
+            await self.store.save_operation(key, None)
+        except Exception:
+            self.log.exception("Clôture du journal reportée pour l'événement %s", scheduled.id)
+        await dm.send("✅ Événement créé, salon privé ouvert et annoncé !")
+
+    async def _delete_created(self, resources):
+        complete = True
+        for resource in reversed(resources):
+            try:
+                await resource.delete()
+            except discord.NotFound:
+                continue
+            except discord.HTTPException:
+                complete = False
+                self.log.exception("Compensation reportée pour la ressource %s", resource.id)
+        return complete
+
+    async def _recover_creation(self, key, operation):
+        event_id = operation.get("event_id")
+        if event_id and str(event_id) in self.store.events:
+            await self.store.save_operation(key, None)
+            return
+        guild = self.bot.get_guild(operation["guild_id"])
+        if guild is None:
+            raise RuntimeError("Serveur de l'opération événementielle indisponible.")
+        operation = dict(operation)
+        if missing := operation.get("next"):
+            started_at = datetime.fromisoformat(operation["started_at"])
+            if missing == "message_id":
+                try:
+                    channel = await guild.fetch_channel(operation["channel_id"])
+                except discord.NotFound:
+                    pass
+                else:
+                    url = f"https://discord.com/events/{guild.id}/{event_id}"
+                    async for message in channel.history(limit=None, after=started_at):
+                        if message.author == self.bot.user and any(embed.url == url for embed in message.embeds):
+                            operation[missing] = message.id
+                            break
+            else:
+                actions = {"role_id": discord.AuditLogAction.role_create,
+                           "event_channel_id": discord.AuditLogAction.channel_create,
+                           "event_id": discord.AuditLogAction.scheduled_event_create}
+                async for entry in guild.audit_logs(limit=None, after=started_at, user=self.bot.user, action=actions[missing]):
+                    if entry.reason == f"Événement Evolution {key}":
+                        operation[missing] = entry.target.id
+                        break
+                event_id = operation.get("event_id")
+            if not operation.get(missing) and discord.utils.utcnow() < started_at + timedelta(minutes=1):
+                raise RuntimeError("La création Discord est encore en cours de vérification.")
+        resources = []
+        if role_id := operation.get("role_id"):
+            role = next((role for role in await guild.fetch_roles() if role.id == role_id), None)
+            if role:
+                resources.append(role)
+        fetches = []
+        if channel_id := operation.get("event_channel_id"):
+            fetches.append((guild.fetch_channel, channel_id))
+        if event_id:
+            fetches.append((guild.fetch_scheduled_event, event_id))
+        if message_id := operation.get("message_id"):
+            try:
+                channel = await guild.fetch_channel(operation["channel_id"])
+            except discord.NotFound:
+                pass
+            else:
+                fetches.append((channel.fetch_message, message_id))
+        for fetch, identifier in fetches:
+            try:
+                resources.append(await fetch(identifier))
+            except discord.NotFound:
+                pass
+        if not await self._delete_created(resources):
+            raise RuntimeError("La compensation événementielle sera réessayée.")
+        await self.store.save_operation(key, None)
+
+    def _retry_recovery(self, key, operation):
+        if key in self._recoveries:
+            return
+
+        async def retry():
+            while True:
+                await asyncio.sleep(60)
+                try:
+                    await self.store.load()
+                    event_id = operation.get("event_id")
+                    await self._recover_creation(key, operation)
+                    if event_id and (event := self.store.events.get(str(event_id))):
+                        await self._restore_view(self._event_data_to_store_data(event_id, event))
+                    return
+                except Exception:
+                    self.log.exception("Compensation événementielle en attente : %s", key)
+
+        task = asyncio.create_task(retry())
+        self._recoveries[key] = task
+        task.add_done_callback(lambda completed: self._recoveries.pop(key, None))
+
+    async def _create_event_role(self, guild: discord.Guild, draft: EventDraft, *, reason="Rôle participants event") -> discord.Role:
         role_name = f"Participe à l'event {draft.name}"[:100]
-        existing = discord.utils.get(guild.roles, name=role_name)
-        if existing:
-            return existing
-        return await guild.create_role(name=role_name, mentionable=True, reason="Rôle participants event")
+        return await guild.create_role(name=role_name, mentionable=True, reason=reason)
 
     async def _create_event_channel(
-        self, guild: discord.Guild, draft: EventDraft, role: discord.Role
+        self, guild: discord.Guild, draft: EventDraft, role: discord.Role, *, reason="Salon de l'événement"
     ) -> discord.TextChannel:
         slug = slugify(draft.name)
         category = discord.utils.get(guild.categories, name=EVENT_CAT_NAME)
         if category is None:
             category = await guild.create_category(EVENT_CAT_NAME, reason="Catégorie événements")
-        existing = discord.utils.get(category.text_channels, name=f"event-{slug}")
-        if existing:
-            return existing
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             role: discord.PermissionOverwrite(view_channel=True, send_messages=True),
@@ -554,28 +725,49 @@ class EventConversationCog(commands.Cog):
         staff = discord.utils.get(guild.roles, name=STAFF_ROLE_NAME)
         if staff:
             overwrites[staff] = discord.PermissionOverwrite(view_channel=True)
-        return await guild.create_text_channel(f"event-{slug}", overwrites=overwrites, category=category)
+        return await guild.create_text_channel(f"event-{slug}", overwrites=overwrites, category=category, reason=reason)
 
     # ------------------------------------------------------------------ #
     # Cleanup                                                            #
     # ------------------------------------------------------------------ #
-    async def _schedule_cleanup(
-        self, role: discord.Role, channel: discord.TextChannel, end_time: datetime, event_id: int
-    ):
-        delay = max(0, (end_time - discord.utils.utcnow()).total_seconds())
-        if delay:
+    def _track_cleanup(self, role, channel, end_time, event_id):
+        if event_id in self._cleanups:
+            return
+
+        async def run():
+            while True:
+                try:
+                    await self._schedule_cleanup(role, channel, end_time, event_id)
+                    return
+                except Exception:
+                    self.log.exception("Nettoyage reporté pour l'événement %s", event_id)
+                    await asyncio.sleep(60)
+
+        task = asyncio.create_task(run())
+        self._cleanups[event_id] = task
+        task.add_done_callback(lambda completed: self._cleanups.pop(event_id, None))
+
+    async def _schedule_cleanup(self, role, channel, end_time, event_id):
+        delay = (end_time - discord.utils.utcnow()).total_seconds()
+        if delay > 0:
             await asyncio.sleep(delay)
-        try:
-            await channel.delete(reason="Fin de l’événement – suppression salon privé")
-        except discord.HTTPException:
-            pass
-        try:
-            await role.delete(reason="Fin de l’événement – suppression rôle temporaire")
-        except discord.HTTPException:
-            pass
-        if self.console:
-            await self.console.delete(event_id)
-        await self.store.delete_event(str(event_id))
+        async with self._cleanup_lock:
+            view = self._views.get(event_id)
+            if view is not None:
+                async with view._lock:
+                    view._active = False
+            other_events = [event for key, event in self.store.events.items() if key != str(event_id)]
+            for resource, field in ((channel, "event_channel_id"), (role, "temp_role_id")):
+                if resource is None or any(getattr(event, field) == resource.id for event in other_events):
+                    continue
+                try:
+                    await resource.delete(reason="Fin de l’événement")
+                except discord.NotFound:
+                    pass
+            await self.store.delete_event(str(event_id))
+            view = self._views.pop(event_id, None)
+            if view is not None:
+                view.stop()
 
     # ------------------------------------------------------------------ #
     # Persistence                                                        #
@@ -622,7 +814,7 @@ class EventConversationCog(commands.Cog):
             description=store_data.get("description") or "",
             starts_at=_parse_dt(store_data.get("starts_at")) or discord.utils.utcnow(),
             ends_at=_parse_dt(store_data.get("ends_at")),
-            max_participants=store_data.get("max_slots"),
+            max_participants=None if store_data.get("max_slots") in (0, "0") else store_data.get("max_slots"),
             timezone=store_data.get("timezone"),
             temp_role_id=store_data.get("role_id"),
             author_id=store_data.get("author_id"),
@@ -635,67 +827,62 @@ class EventConversationCog(commands.Cog):
         )
 
     async def _persist_store_data(self, store_data: dict) -> None:
-        try:
-            event_data = self._store_data_to_event(store_data)
-        except Exception:
-            self.log.exception("Failed to serialize event %s for persistence", store_data.get("event_id"))
-            return
+        event_data = self._store_data_to_event(store_data)
         await self.store.save_event(str(store_data.get("event_id")), event_data)
 
     # ------------------------------------------------------------------ #
     # Restaurer les views après reboot                                   #
     # ------------------------------------------------------------------ #
     async def _restore_view(self, rec: dict):
+        event_id = int(rec["event_id"])
+        rec["event_id"] = event_id
+        guild = self.bot.get_guild(rec["guild_id"]) if rec.get("guild_id") else None
+        announce = None
+        message = None
+        access_error = None
         try:
-            rec["event_id"] = int(rec.get("event_id"))
-        except (TypeError, ValueError):
+            if rec.get("channel_id"):
+                announce = await self.bot.fetch_channel(rec["channel_id"])
+                guild = guild or announce.guild
+            if announce and rec.get("message_id"):
+                message = await announce.fetch_message(rec["message_id"])
+        except discord.NotFound:
             pass
-        try:
-            chan = await self.bot.fetch_channel(rec["channel_id"])
-            msg: discord.Message = await chan.fetch_message(rec["message_id"])
-        except Exception:
-            return
-        guild = chan.guild
-        role = guild.get_role(rec["role_id"])
-        if role is None:
-            return
-        guild_id = getattr(guild, "id", None)
-        if guild_id is not None:
-            rec.setdefault("guild_id", guild_id)
-        embeds = getattr(msg, "embeds", None) or []
-        first_embed = embeds[0] if embeds else None
-        rec.setdefault("title", first_embed.title if first_embed else "Événement")
-        rec.setdefault(
-            "description", first_embed.description if first_embed else ""
-        )
-        rec.setdefault("starts_at", None)
-        author_id = getattr(msg, "author", None)
-        if author_id is not None and getattr(author_id, "id", None) is not None:
-            rec.setdefault("author_id", author_id.id)
-        rec.setdefault("timezone", str(LOCAL_TZ))
-        view = RSVPView(role, rec.get("max_slots"), parent_cog=self, store_data=rec)
-        view._going.update(rec.get("going", []))
-        self.bot.add_view(view, message_id=msg.id)
-
-        ends_iso = rec.get("ends_at")
-        channel_id = rec.get("event_channel_id")
-        if ends_iso and channel_id:
-            ends_at = datetime.fromisoformat(ends_iso)
-            chan_priv = guild.get_channel(channel_id)
-            now = discord.utils.utcnow()
-            if ends_at.tzinfo and now.tzinfo is None:
-                now = now.replace(tzinfo=ends_at.tzinfo)
-            elif ends_at.tzinfo is None and now.tzinfo:
-                ends_at = ends_at.replace(tzinfo=now.tzinfo)
-            if chan_priv and role:
-                if ends_at <= now:
-                    self.bot.loop.create_task(
-                        self._schedule_cleanup(role, chan_priv, now, rec["event_id"])
-                    )
-                elif ends_at > now:
-                    self.bot.loop.create_task(
-                        self._schedule_cleanup(role, chan_priv, ends_at, rec["event_id"])
-                    )
+        except discord.HTTPException as exc:
+            access_error = exc
+        if guild is None:
+            if private_id := rec.get("event_channel_id"):
+                try:
+                    guild = (await self.bot.fetch_channel(private_id)).guild
+                except discord.NotFound:
+                    pass
+        if guild is None and rec.get("role_id"):
+            guild = next((g for g in self.bot.guilds if g.get_role(rec["role_id"])), None)
+        if guild is None or (
+            rec.get("guild_id") and guild.id != rec["guild_id"]
+        ) or (announce and announce.guild != guild):
+            raise RuntimeError(f"Serveur de l'événement {event_id} indisponible.")
+        role = guild.get_role(rec["role_id"]) if rec.get("role_id") else None
+        if role is None and rec.get("role_id"):
+            role = next((r for r in await guild.fetch_roles() if r.id == rec["role_id"]), None)
+        if role and message and event_id not in self._views:
+            view = RSVPView(role, rec.get("max_slots"), parent_cog=self, store_data=rec)
+            self.bot.add_view(view, message_id=message.id)
+            self._views[event_id] = view
+        if rec.get("ends_at"):
+            end = datetime.fromisoformat(rec["ends_at"])
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            channel_id = rec.get("event_channel_id")
+            channel = guild.get_channel(channel_id) if channel_id else None
+            if channel_id and channel is None:
+                try:
+                    channel = await guild.fetch_channel(channel_id)
+                except discord.NotFound:
+                    pass
+            self._track_cleanup(role, channel, end, event_id)
+        if access_error:
+            raise access_error
 
     # ------------------------------------------------------------------ #
     # Misc helpers                                                       #

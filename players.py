@@ -6,6 +6,8 @@ import json
 import asyncio
 import logging
 import tempfile
+from contextlib import asynccontextmanager
+from copy import deepcopy
 import discord
 from datetime import datetime
 from discord.ext import commands
@@ -13,6 +15,7 @@ from typing import Dict, List, Optional, Tuple
 
 from utils.channel_resolver import resolve_text_channel
 from utils.discord_history import fetch_channel_history
+from utils.console_json_store import ConsoleJSONSnapshotStore
 
 DATA_ROOT = os.path.dirname(__file__)
 DATA_FILE = os.path.join(DATA_ROOT, "players_data.json")
@@ -57,9 +60,17 @@ def charger_donnees() -> Dict[str, dict]:
     return {}
 
 def sauvegarder_donnees(data: Dict[str, dict]):
-    print(f"[DEBUG] Sauvegarde de {len(data)} enregistrements dans {DATA_FILE}")
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(os.path.abspath(DATA_FILE)),
+                                         encoding="utf-8", delete=False) as handle:
+            path = handle.name
+            json.dump(data, handle, indent=4, ensure_ascii=False)
+        os.replace(path, DATA_FILE)
+    finally:
+        if path and os.path.exists(path):
+            os.unlink(path)
+
 
 def chunk_list(lst, chunk_size=25):
     for i in range(0, len(lst), chunk_size):
@@ -77,6 +88,10 @@ def _parse_channel_id(raw_value: Optional[str]) -> Optional[int]:
     except ValueError:
         return None
 
+class PlayerPersistenceError(RuntimeError):
+    """La sauvegarde des joueurs dans le salon console reste à confirmer."""
+
+
 class PlayersCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -86,6 +101,11 @@ class PlayersCog(commands.Cog):
         self.console_message_id: Optional[int] = None
         self._init_task: Optional[asyncio.Task] = None
         self._init_lock = asyncio.Lock()
+        self._mutation_lock = asyncio.Lock()
+        self._store = ConsoleJSONSnapshotStore(
+            bot, marker=PLAYERS_MARKER, filename=DATA_FILE_NAME, pin_messages=True,
+            history_limit_env="PLAYERS_SNAPSHOT_HISTORY_LIMIT",
+        )
         print(f"[DEBUG] PlayersCog initialisé (avant lecture {CONSOLE_CHANNEL_NAME}).")
 
     async def cog_load(self):
@@ -101,91 +121,42 @@ class PlayersCog(commands.Cog):
             try:
                 await self.bot.wait_until_ready()
                 self.console_channel = await self._resolve_console_channel()
-                found_in_console = False
-                if self.console_channel:
-                    found_in_console = await self._load_data_from_console(self.console_channel)
-                else:
-                    print(f"[DEBUG] Salon #{CONSOLE_CHANNEL_NAME} introuvable au démarrage.")
-                if not found_in_console:
+                if self.console_channel is None:
+                    raise PlayerPersistenceError("Salon #console introuvable.")
+                if not await self._load_data_from_console(self.console_channel):
                     self.persos_data = charger_donnees()
-                    if self.persos_data:
-                        print("[DEBUG] Données chargées depuis le fichier local (fallback).")
-                    else:
-                        print(f"[DEBUG] Aucune donnée trouvée ni en {CONSOLE_CHANNEL_NAME} ni en local.")
-            except Exception as exc:
-                print(f"[DEBUG] Erreur lors de l'initialisation des données joueurs : {exc}")
-            finally:
                 self.initialized = True
-                print(f"[DEBUG] initialize_data terminé. {len(self.persos_data)} enregistrements.")
+            except Exception:
+                logger.warning("Chargement des fiches joueurs impossible dans #console.", exc_info=True)
 
-    async def dump_data_to_console(
-        self,
-        ctx: commands.Context = None,
-        guild: Optional[discord.Guild] = None,
-    ):
-        sauvegarder_donnees(self.persos_data)
-        target_guild = guild or (ctx.guild if ctx and ctx.guild else None)
-        logger.debug(
-            "Players persistence targeting guild id=%s name=%s",
-            getattr(target_guild, "id", None),
-            getattr(target_guild, "name", None),
-        )
-        console_channel = await self._resolve_console_channel(target_guild)
-        logger.debug(
-            "Players persistence resolved console channel id=%s name=%s",
-            getattr(console_channel, "id", None),
-            getattr(console_channel, "name", None),
-        )
-        if not console_channel:
-            print(f"[DEBUG] Salon #{CONSOLE_CHANNEL_NAME} introuvable, impossible de publier le JSON.")
-            return
-        self.console_channel = console_channel
-        data_str = json.dumps(self.persos_data, indent=4, ensure_ascii=False)
-        async def ensure_pinned(message: discord.Message):
-            try:
-                if not message.pinned:
-                    await message.pin()
-            except Exception as exc:
-                print(f"[DEBUG] Impossible d'épingler le snapshot console : {exc}")
+    @asynccontextmanager
+    async def _mutation(self, guild=None):
+        async with self._mutation_lock:
+            await self._ensure_initialized()
+            candidate = deepcopy(self.persos_data)
+            yield candidate
+            if candidate != self.persos_data:
+                await self.dump_data_to_console(guild=guild, data=candidate)
+                self.persos_data = candidate
 
-        if len(data_str) < 1900:
-            message_content = f"{PLAYERS_MARKER}\n```json\n{data_str}\n```"
-            existing_message = await self._get_console_snapshot(console_channel)
-            if existing_message:
-                await existing_message.edit(content=message_content, attachments=[])
-                self.console_message_id = existing_message.id
-                await ensure_pinned(existing_message)
-            else:
-                sent_message = await console_channel.send(message_content)
-                self.console_message_id = sent_message.id
-                await ensure_pinned(sent_message)
-        else:
-            temp_file_path = self._as_temp_file(data_str)
-            existing_message = await self._get_console_snapshot(console_channel)
-            if existing_message:
-                try:
-                    await existing_message.delete()
-                except discord.HTTPException as exc:
-                    print(f"[DEBUG] Impossible de supprimer l'ancien snapshot console : {exc}")
-            try:
-                sent_message = await console_channel.send(
-                    f"{PLAYERS_MARKER} (fichier)",
-                    file=discord.File(fp=temp_file_path, filename=DATA_FILE_NAME)
-                )
-                self.console_message_id = sent_message.id
-                await ensure_pinned(sent_message)
-            finally:
-                try:
-                    os.remove(temp_file_path)
-                except OSError:
-                    pass
-
-    def _as_temp_file(self, data_str: str) -> str:
-        tmp = tempfile.NamedTemporaryFile(delete=False, mode="w", encoding="utf-8", suffix=".json")
-        tmp.write(data_str)
-        tmp.flush()
-        tmp.close()
-        return tmp.name
+    async def dump_data_to_console(self, ctx=None, guild=None, *, data=None):
+        candidate = self.persos_data if data is None else data
+        try:
+            channel = await self._resolve_console_channel(guild or getattr(ctx, "guild", None))
+            if channel is None:
+                raise PlayerPersistenceError("Salon #console introuvable.")
+            existing = await self._get_console_snapshot(channel)
+            saved = await self._store.replace(channel, existing, candidate)
+        except Exception as exc:
+            self.initialized = False
+            logger.warning("Sauvegarde des fiches joueurs non confirmée.", exc_info=True)
+            raise PlayerPersistenceError("Sauvegarde impossible dans #console.") from exc
+        self.console_channel = channel
+        self.console_message_id = saved.id
+        try:
+            sauvegarder_donnees(candidate)
+        except OSError:
+            logger.warning("Copie locale indisponible après sauvegarde dans #console.", exc_info=True)
 
     async def _resolve_console_channel(self, guild: Optional[discord.Guild] = None) -> Optional[discord.TextChannel]:
         channel: Optional[discord.abc.GuildChannel] = None
@@ -215,10 +186,7 @@ class PlayersCog(commands.Cog):
         return None
 
     async def _load_data_from_console(self, console_channel: discord.TextChannel) -> bool:
-        try:
-            pinned_messages = await console_channel.pins()
-        except Exception:
-            pinned_messages = []
+        pinned_messages = await console_channel.pins()
         candidates: List[discord.Message] = []
         seen_ids = set()
         for message in pinned_messages:
@@ -232,7 +200,7 @@ class PlayersCog(commands.Cog):
         messages = await fetch_channel_history(
             console_channel,
             limit=limit,
-            reason="players.console",
+            reason="players.console", raise_errors=True,
         )
         for message in messages:
             if message.id not in seen_ids:
@@ -244,6 +212,7 @@ class PlayersCog(commands.Cog):
         )
         best_data: Optional[Dict[str, dict]] = None
         best_message: Optional[discord.Message] = None
+        found_snapshot = False
         for message in candidates:
             if message.author != self.bot.user:
                 continue
@@ -252,6 +221,7 @@ class PlayersCog(commands.Cog):
             has_file = any(att.filename == DATA_FILE_NAME for att in message.attachments)
             if not (has_marker or has_file):
                 continue
+            found_snapshot = True
             parsed: Optional[Dict[str, dict]] = None
             for attachment in message.attachments:
                 if attachment.filename != DATA_FILE_NAME:
@@ -274,7 +244,7 @@ class PlayersCog(commands.Cog):
             best_data = parsed
             best_message = message
             break
-        if best_data and best_message:
+        if best_data is not None and best_message is not None:
             self.persos_data = best_data
             self.console_message_id = best_message.id
             snapshot_date = (
@@ -284,6 +254,8 @@ class PlayersCog(commands.Cog):
                 f"[DEBUG] Données récupérées depuis #{CONSOLE_CHANNEL_NAME} (message {best_message.id}, {snapshot_date}, {len(best_data)} entrées)."
             )
             return True
+        if found_snapshot:
+            raise PlayerPersistenceError("Aucune sauvegarde de joueurs lisible dans #console.")
         return False
 
     def _extract_json_from_message(self, content: str) -> Optional[Dict[str, dict]]:
@@ -309,8 +281,10 @@ class PlayersCog(commands.Cog):
             return None
 
     def _looks_like_players_data(self, data: dict) -> bool:
-        if not isinstance(data, dict) or not data:
+        if not isinstance(data, dict):
             return False
+        if not data:
+            return True
         forbidden = {
             "messages",
             "edits",
@@ -328,67 +302,26 @@ class PlayersCog(commands.Cog):
                 return True
         return False
 
-    def _is_console_snapshot(self, message: discord.Message) -> bool:
-        if message.author != self.bot.user:
-            return False
-        content = message.content or ""
-        if PLAYERS_MARKER in content:
-            return True
-        if any(att.filename == DATA_FILE_NAME for att in getattr(message, "attachments", []) or []):
-            return True
-        return False
-
     async def _get_console_snapshot(self, console_channel: discord.TextChannel) -> Optional[discord.Message]:
-        if self.console_message_id:
-            try:
-                message = await console_channel.fetch_message(self.console_message_id)
-                if self._is_console_snapshot(message):
-                    return message
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                self.console_message_id = None
-        try:
-            pinned = await console_channel.pins()
-        except Exception:
-            pinned = []
-        for msg in pinned:
-            if self._is_console_snapshot(msg):
-                self.console_message_id = msg.id
-                return msg
-        limit = max(
-            int(os.getenv("PLAYERS_SNAPSHOT_HISTORY_LIMIT", os.getenv("CONSOLE_HISTORY_LIMIT", "200"))),
-            0,
-        )
-        messages = await fetch_channel_history(
-            console_channel,
-            limit=limit,
-            reason="players.snapshot",
-        )
-        for msg in messages:
-            if self._is_console_snapshot(msg):
-                self.console_message_id = msg.id
-                return msg
-        return None
+        message, _ = await self._store.load_latest(channel=console_channel, current_message_id=self.console_message_id)
+        return message
 
     async def _ensure_initialized(self):
         if self.initialized:
             return
-        task = self._init_task
-        if task:
-            try:
-                await task
-            except Exception as exc:
-                print(f"[DEBUG] Erreur lors de l'attente de l'initialisation : {exc}")
-        if not self.initialized:
+        if self._init_task and not self._init_task.done():
+            await asyncio.shield(self._init_task)
+        else:
             await self.initialize_data()
+        if not self.initialized:
+            raise PlayerPersistenceError("Chargement impossible depuis #console.")
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
-        await self._ensure_initialized()
-        member_id = str(member.id)
-        if member_id in self.persos_data:
-            stored_name = self.persos_data[member_id].get("discord_name", member.display_name)
-            del self.persos_data[member_id]
-            await self.dump_data_to_console(guild=member.guild)
+        async with self._mutation(member.guild) as records:
+            entry = records.pop(str(member.id), None)
+        if entry is not None:
+            stored_name = entry.get("discord_name", member.display_name)
             recruitment_channel = resolve_text_channel(
                 member.guild,
                 id_env="RECRUTEMENT_CHANNEL_ID",
@@ -407,22 +340,22 @@ class PlayersCog(commands.Cog):
         if not pseudo:
             await ctx.send("Usage : !recrutement <PseudoNouveau>")
             return
-        for uid, data in self.persos_data.items():
-            existing_name = data.get("discord_name", "")
-            if existing_name.lower() == pseudo.lower():
-                await ctx.send(f"Le joueur **{pseudo}** existe déjà dans la base.")
-                return
-        new_id = f"recrue_{pseudo.lower()}"
-        suffix = 1
-        while new_id in self.persos_data:
-            new_id = f"recrue_{pseudo.lower()}_{suffix}"
-            suffix += 1
-        self.persos_data[new_id] = {
-            "discord_name": pseudo,
-            "main": "",
-            "mules": []
-        }
-        await self.dump_data_to_console(ctx)
+        async with self._mutation(ctx.guild) as records:
+            for uid, data in records.items():
+                existing_name = data.get("discord_name", "")
+                if existing_name.lower() == pseudo.lower():
+                    await ctx.send(f"Le joueur **{pseudo}** existe déjà dans la base.")
+                    return
+            new_id = f"recrue_{pseudo.lower()}"
+            suffix = 1
+            while new_id in records:
+                new_id = f"recrue_{pseudo.lower()}_{suffix}"
+                suffix += 1
+            records[new_id] = {
+                "discord_name": pseudo,
+                "main": "",
+                "mules": []
+            }
         await ctx.send(f"Le joueur **{pseudo}** a été créé dans la base (ID: {new_id}).")
 
     @commands.group(name="membre", invoke_without_command=True)
@@ -490,28 +423,28 @@ class PlayersCog(commands.Cog):
         if not pseudo:
             await ctx.send("Usage : !membre del <pseudo>")
             return
-        mention = None
-        if len(ctx.message.mentions) == 1:
-            mention = ctx.message.mentions[0]
-        target_id = None
-        target_name = None
-        if mention is not None:
-            mention_id = str(mention.id)
-            if mention_id in self.persos_data:
-                target_id = mention_id
-                target_name = self.persos_data[mention_id].get("discord_name", "")
-        else:
-            for uid, data in self.persos_data.items():
-                stored_name = data.get("discord_name", "")
-                if stored_name.lower() == pseudo.lower():
-                    target_id = uid
-                    target_name = stored_name
-                    break
-        if not target_id:
-            await ctx.send(f"Impossible de trouver **{pseudo}** dans la base.")
-            return
-        del self.persos_data[target_id]
-        await self.dump_data_to_console(ctx)
+        async with self._mutation(ctx.guild) as records:
+            mention = None
+            if len(ctx.message.mentions) == 1:
+                mention = ctx.message.mentions[0]
+            target_id = None
+            target_name = None
+            if mention is not None:
+                mention_id = str(mention.id)
+                if mention_id in records:
+                    target_id = mention_id
+                    target_name = records[mention_id].get("discord_name", "")
+            else:
+                for uid, data in records.items():
+                    stored_name = data.get("discord_name", "")
+                    if stored_name.lower() == pseudo.lower():
+                        target_id = uid
+                        target_name = stored_name
+                        break
+            if not target_id:
+                await ctx.send(f"Impossible de trouver **{pseudo}** dans la base.")
+                return
+            del records[target_id]
         await ctx.send(f"Le joueur **{target_name or pseudo}** (ID: {target_id}) a été supprimé de la base.")
 
     @membre_group.command(name="principal")
@@ -520,78 +453,63 @@ class PlayersCog(commands.Cog):
         if not nom_perso:
             await ctx.send("Usage : !membre principal <NomPerso>")
             return
-        author_id = str(ctx.author.id)
-        author_name = ctx.author.display_name
-        self._verifier_et_fusionner_id(author_id, author_name, nom_perso)
-        if author_id not in self.persos_data:
-            self.persos_data[author_id] = {
-                "discord_name": author_name,
-                "main": nom_perso,
-                "mules": []
-            }
-        else:
-            self.persos_data[author_id]["discord_name"] = author_name
-            self.persos_data[author_id]["main"] = nom_perso
-        await self.dump_data_to_console(ctx)
+        await self.auto_register_member(ctx.author.id, ctx.author.display_name, nom_perso, guild=ctx.guild)
         await ctx.send(f"Votre personnage principal est maintenant **{nom_perso}**.")
 
     @membre_group.command(name="addmule")
     async def membre_addmule(self, ctx: commands.Context, *, nom_mule: str = None):
-        await self._ensure_initialized()
-        if not nom_mule:
-            await ctx.send("Usage : !membre addmule <NomMule>")
-            return
-        author_id = str(ctx.author.id)
-        author_name = ctx.author.display_name
-        self._verifier_et_fusionner_id(author_id, author_name)
-        if author_id not in self.persos_data:
-            self.persos_data[author_id] = {
-                "discord_name": author_name,
-                "main": "",
-                "mules": []
-            }
-        mules_list = self.persos_data[author_id].get("mules", [])
-        existing = {mule.lower() for mule in mules_list if isinstance(mule, str)}
-        if nom_mule.lower() in existing:
-            await ctx.send(f"La mule **{nom_mule}** est déjà enregistrée.")
-            return
-        mules_list.append(nom_mule)
-        self.persos_data[author_id]["mules"] = mules_list
-        await self.dump_data_to_console(ctx)
-        await ctx.send(f"La mule **{nom_mule}** a été ajoutée pour **{author_name}**.")
+        await self._mule_command(ctx, nom_mule, add=True)
 
     @membre_group.command(name="delmule")
     async def membre_delmule(self, ctx: commands.Context, *, nom_mule: str = None):
-        await self._ensure_initialized()
-        if not nom_mule:
-            await ctx.send("Usage : !membre delmule <NomMule>")
+        await self._mule_command(ctx, nom_mule, add=False)
+
+    async def _mule_command(self, ctx, name, *, add):
+        if not name:
+            await ctx.send(f"Usage : !membre {'addmule' if add else 'delmule'} <NomMule>")
             return
-        author_id = str(ctx.author.id)
-        author_name = ctx.author.display_name
-        self._verifier_et_fusionner_id(author_id, author_name)
-        if author_id not in self.persos_data:
+        try:
+            changed = await self.change_mule(ctx.author.id, ctx.author.display_name, name, add=add, guild=ctx.guild)
+        except PlayerPersistenceError as exc:
+            ctx.command_failed = True
+            await ctx.send(str(exc))
+            return
+        if changed:
+            action = f"ajoutée pour **{ctx.author.display_name}**" if add else "retirée de votre liste"
+            await ctx.send(f"La mule **{name}** a été {action}.")
+        elif add:
+            await ctx.send(f"La mule **{name}** est déjà enregistrée.")
+        elif str(ctx.author.id) not in self.persos_data:
             await ctx.send(NOT_REGISTERED_MESSAGE)
-            return
-        mules_list = self.persos_data[author_id].get("mules", [])
-        index_to_remove = None
-        for idx, mule in enumerate(mules_list):
-            if isinstance(mule, str) and mule.lower() == nom_mule.lower():
-                index_to_remove = idx
-                break
-        if index_to_remove is None:
-            await ctx.send(f"La mule **{nom_mule}** n'est pas dans votre liste.")
-            return
-        removed_mule = mules_list.pop(index_to_remove)
-        self.persos_data[author_id]["mules"] = mules_list
-        await self.dump_data_to_console(ctx)
-        await ctx.send(f"La mule **{removed_mule}** a été retirée de votre liste.")
+        else:
+            await ctx.send(f"La mule **{name}** n'est pas dans votre liste.")
+
+    async def change_mule(self, discord_id: int, display_name: str, mule: str, *, add: bool, guild=None) -> bool:
+        uid = str(discord_id)
+        async with self._mutation(guild) as records:
+            self._merge_recruit(records, uid, display_name)
+            if uid not in records:
+                if not add:
+                    return False
+                records[uid] = {"discord_name": display_name, "main": "", "mules": []}
+            mules = records[uid].setdefault("mules", [])
+            index = next((i for i, value in enumerate(mules) if isinstance(value, str) and value.casefold() == mule.casefold()), None)
+            if add and index is None:
+                mules.append(mule)
+            elif not add and index is not None:
+                mules.pop(index)
+            else:
+                return False
+        return True
 
     @membre_group.command(name="moi")
     async def membre_moi(self, ctx: commands.Context):
         await self._ensure_initialized()
         author_id = str(ctx.author.id)
         author_name = ctx.author.display_name
-        self._verifier_et_fusionner_id(author_id, author_name)
+        if author_id not in self.persos_data:
+            async with self._mutation(ctx.guild) as records:
+                self._merge_recruit(records, author_id, author_name)
         if author_id not in self.persos_data:
             await ctx.send(NOT_REGISTERED_MESSAGE)
             return
@@ -712,57 +630,34 @@ class PlayersCog(commands.Cog):
         results.sort(key=lambda item: item[2])
         return [(uid, label) for uid, label, _ in results]
 
-    def _verifier_et_fusionner_id(self, vrai_id: str, *aliases: str):
-        if vrai_id in self.persos_data:
+    def _merge_recruit(self, records, uid, *aliases):
+        if uid in records:
             return
-        alias_pairs: list[tuple[str, str]] = []
-        for alias in aliases:
-            if not alias:
+        names = {alias.casefold().strip() for alias in aliases if alias and alias.strip()}
+        exact, partial = set(), set()
+        for key, entry in records.items():
+            if not key.startswith("recrue_"):
                 continue
-            lowered = alias.lower()
-            slug = ''.join(ch for ch in lowered if ch.isalnum())
-            alias_pairs.append((lowered, slug))
-        if not alias_pairs:
-            return
-        for uid, data in list(self.persos_data.items()):
-            candidates = (
-                data.get("discord_name", ""),
-                data.get("main", ""),
-            )
-            for candidate in candidates:
-                if not candidate:
+            for field in ("discord_name", "main"):
+                value = (entry.get(field) or "").casefold().strip()
+                if not value:
                     continue
-                cand_lower = candidate.lower()
-                cand_slug = ''.join(ch for ch in cand_lower if ch.isalnum())
-                for alias_lower, alias_slug in alias_pairs:
-                    if (
-                        cand_lower == alias_lower
-                        or cand_lower in alias_lower
-                        or alias_lower in cand_lower
-                        or (cand_slug and cand_slug == alias_slug)
-                    ):
-                        if uid == vrai_id:
-                            return
-                        self.persos_data[vrai_id] = data
-                        del self.persos_data[uid]
-                        sauvegarder_donnees(self.persos_data)
-                        return
+                token = self._normalize_token(value)
+                if value in names or (token and any(token == self._normalize_token(name) for name in names)):
+                    exact.add(key)
+                elif any(value in name or name in value for name in names):
+                    partial.add(key)
+        matches = exact or partial
+        if len(matches) == 1:
+            records[uid] = records.pop(matches.pop())
 
-    async def auto_register_member(self, discord_id: int, discord_display_name: str, dofus_pseudo: str):
-        await self._ensure_initialized()
-        author_id = str(discord_id)
-        self._verifier_et_fusionner_id(author_id, discord_display_name, dofus_pseudo)
-        if author_id not in self.persos_data:
-            self.persos_data[author_id] = {
-                "discord_name": discord_display_name,
-                "main": dofus_pseudo,
-                "mules": []
-            }
-        else:
-            self.persos_data[author_id]["discord_name"] = discord_display_name
-            self.persos_data[author_id]["main"] = dofus_pseudo
-        await self.dump_data_to_console()
-        print(f"[DEBUG] auto_register_member : {discord_display_name} ({author_id}) --> main={dofus_pseudo}")
+    async def auto_register_member(self, discord_id: int, discord_display_name: str, dofus_pseudo: str, *, guild=None):
+        uid = str(discord_id)
+        async with self._mutation(guild) as records:
+            self._merge_recruit(records, uid, discord_display_name, dofus_pseudo)
+            entry = records.setdefault(uid, {"mules": []})
+            entry.update(discord_name=discord_display_name, main=dofus_pseudo)
+
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(PlayersCog(bot))
