@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import inspect
 from io import BytesIO
 import logging
 import re
@@ -17,12 +18,14 @@ from utils.evo_budget import Budget
 from utils.evo_budget_store import ConsoleBudgetStore
 from utils.evo_config import EvoConfig, EvoError, NANO
 from utils.evo_messages import split_messages
-from utils.evo_operations import Approval, check_sources, confirmation_choice, private_by_default
+from utils.evo_operations import Approval, check_sources, confirmation_choice, prepare_image_only, private_by_default
 from utils.evo_routing import publication_target
 from utils.evo_safety import ToolContext, clean, output_text
 from utils.evo_exo import share_session, revoke_session, clear_member_shares, clear_shares
 from utils.evo_images import ImageResult, ImageService, ImageSession, ImageSessions, ensure_image_access, image_intent
 from utils.evo_image_ui import ImageActions
+from utils.evo_media import MediaFollowup, image_only_publication, media_request, prepare_asset, standalone_image
+from utils.evo_trace import add_details, details_view, intent as trace_intent, observed, selected
 
 log = logging.getLogger(__name__)
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -30,6 +33,11 @@ MAX_ACTIVE_REQUESTS = 2
 MAX_WAITING_REQUESTS = 2
 REQUEST_WAIT_SECONDS = 120
 MAX_REPLY_PARTS = 16
+
+
+def supports_view(sender):
+    params = inspect.signature(sender).parameters
+    return "view" in params or any(value.kind == inspect.Parameter.VAR_KEYWORD for value in params.values())
 
 
 class EvoCog(commands.Cog):
@@ -53,6 +61,7 @@ class EvoCog(commands.Cog):
         self._proposals = {}
         self._images = None
         self._image_sessions = ImageSessions()
+        self._media_followups = OrderedDict()
 
     async def cog_load(self):
         self._cleanup_task = asyncio.create_task(self._cleanup(), name="evo-memory-expiry")
@@ -122,6 +131,9 @@ class EvoCog(commands.Cog):
 
     def _purge_references(self):
         now = time.monotonic()
+        for key, pending in tuple(self._media_followups.items()):
+            if pending.expires <= now:
+                self._media_followups.pop(key, None)
         lifetime = self.config.session_seconds if self.config else 900
         for key, (_, updated) in list(self._last_messages.items()):
             if now - updated >= lifetime:
@@ -136,18 +148,22 @@ class EvoCog(commands.Cog):
     def _interaction_sender(self, interaction, ctx):
         sent = False
 
-        async def send(content, *, view=None, file=None):
+        async def send(content, *, view=None, file=None, files=None):
             nonlocal sent
             options = {"view": view} if view is not None else {}
             if not sent:
-                if file is not None:
+                if files:
+                    options["attachments"] = files
+                elif file is not None:
                     options["attachments"] = [file]
                 result = await interaction.edit_original_response(
                     content=content, allowed_mentions=NO_MENTIONS, **options,
                 )
                 sent = True
                 return result
-            if file is not None:
+            if files:
+                options["files"] = files
+            elif file is not None:
                 options["file"] = file
             return await interaction.followup.send(
                 content=content, allowed_mentions=NO_MENTIONS, suppress_embeds=True,
@@ -166,6 +182,7 @@ class EvoCog(commands.Cog):
         if result.pending_usage:
             content += " Le coût exact reste à confirmer et la réservation prévue reste comptée."
         view = ImageActions(self, result.session, timeout=ctx.config.session_seconds)
+        add_details(view, ctx)
         file = discord.File(BytesIO(result.image.data), filename=result.image.filename)
         try:
             message = await send(content, view=view, file=file)
@@ -212,9 +229,11 @@ class EvoCog(commands.Cog):
         ctx.ephemeral = True
         ctx.origin_message = message
 
-        async def send(content, *, view=None, file=None):
+        async def send(content, *, view=None, file=None, files=None):
             options = {"view": view} if view is not None else {}
-            if file is not None:
+            if files:
+                options["files"] = files
+            elif file is not None:
                 options["file"] = file
             return await message.reply(content, mention_author=False, allowed_mentions=NO_MENTIONS, **options)
 
@@ -337,23 +356,78 @@ class EvoCog(commands.Cog):
             self._seen_triggers.popitem(last=False)
         user_key = (ctx.guild.id, ctx.member.id)
         origin = ctx.origin_message
-        publication = publication_target(question) is not None
+        self._purge_references()
+        followup = self._media_followups.get(ctx.session_key)
+        reference = getattr(getattr(origin, "reference", None), "message_id", None)
+        resumed = followup.resume(question, is_reply=bool(reference and reference == followup.message_id)) if followup else None
+        followup_answer = question
+        if resumed:
+            question = resumed
+        media = media_request(question)
+        if resumed and media is None:
+            media = dict(followup.intent)
+        if resumed and followup.intent["operation"] == "publication" and not followup.intent["destination"]:
+            media["destination"] = followup.destination(followup_answer)
+        publication = publication_target(question) is not None or bool(media and media["operation"] == "publication")
         previous_image = self._image_sessions.get(ctx.session_key)
-        intent = image_mode or (None if publication else image_intent(
+        intent = image_mode or (None if publication or media else image_intent(
             question, has_inputs=bool(attachments) or getattr(origin, "reference", None) is not None,
             has_previous=previous_image is not None,
         ))
-        image_request = not publication and bool(intent or attachments)
+        image_request = not publication and not media and bool(
+            image_mode or intent and standalone_image(question) or attachments and not question.strip()
+        )
+        ctx.media_routing_needed = bool(not image_request and not media and (attachments or intent))
         maximum = 6000 if publication else 4000 if image_request else 1200
         if len(question) > maximum or (not question.strip() and not prompt_if_empty and not attachments):
             await send(f"Écris une demande de 1 à {maximum:,} caractères.".replace(",", " "))
             return
         task = asyncio.current_task()
         try:
-            image_identity = (tuple(getattr(item, "id", None) for item in attachments), image_token) if image_request else ()
+            image_identity = (tuple(getattr(item, "id", None) for item in attachments), image_token) if attachments or image_request else ()
             if not await self._admit_request(ctx, question, send, deepen, image_identity=image_identity):
                 return
-            previous = self._proposals.get(user_key)
+            self._media_followups.pop(ctx.session_key, None)
+            token = followup.previous_token if resumed else getattr(previous_image, "token", None)
+            supplied = tuple(attachments) or (followup.attachments if resumed else ())
+            source_message = followup.origin if resumed and not attachments else origin
+
+            def bind_media(operation, source, prompt):
+                nonlocal media
+                if operation not in {"publication", "activite"} or source not in {"generer", "reprendre"}:
+                    raise EvoError("Demande de média incorrecte.")
+                if not isinstance(prompt, str) or len(prompt) > 4000:
+                    raise EvoError("Le sujet de l’affiche est trop long.")
+                if media and (media["operation"], media["source"]) != (operation, source):
+                    raise EvoError("Le visuel sélectionné ne correspond pas à la demande.")
+                if not media:
+                    media = {"operation": operation, "source": source, "prompt": prompt,
+                             "destination": publication_target(question) if operation == "publication" else None}
+                trace_intent(ctx, "Publication avec affiche" if operation == "publication" else "Sortie avec affiche")
+                ctx.media_intent = media
+
+                async def prepare_media(prompt):
+                    if getattr(ctx, "media_asset", None):
+                        return
+                    if not ctx.ephemeral and not ctx.channel.permissions_for(ctx.guild.me).attach_files:
+                        raise EvoError("Le bot doit pouvoir joindre l’affiche à l’aperçu dans ce salon.")
+                    name = "reprendre_image" if media["source"] == "reprendre" or supplied else "creer_image"
+                    selected(ctx, name)
+                    try:
+                        await prepare_asset(ctx, self._images_ready, self._image_sessions, media,
+                                            supplied, source_message, token, media["prompt"] + "\n" + prompt)
+                    except (EvoError, TimeoutError):
+                        observed(ctx, name, {"erreur": "Image indisponible"})
+                        raise
+                    observed(ctx, name, {"statut": "Affiche prête pour l’aperçu"})
+
+                ctx.prepare_media = prepare_media
+                return {"statut": "Affiche à joindre lors de la préparation de l’aperçu."}
+
+            ctx.bind_media = bind_media
+            if media:
+                bind_media(media["operation"], media["source"], media["prompt"])
+            previous = self._proposals.get(ctx.session_key)
             if previous is not None:
                 previous.discard()
             async with asyncio.timeout(420):
@@ -364,9 +438,12 @@ class EvoCog(commands.Cog):
                         raise EvoError("Le bot doit avoir la permission Joindre des fichiers dans ce salon.")
                     if intent not in (None, "retrieve"):
                         await send("Je prépare ton image. Cela peut prendre quelques minutes.")
+                    trace_intent(ctx, "Préparer une image")
+                    selected(ctx, "reprendre_image" if intent == "retrieve" else "creer_image")
                     result = await images.handle(ctx, question, trigger_id, attachments=attachments,
                                                  origin=origin, mode=intent, token=image_token)
                     if isinstance(result, ImageResult):
+                        observed(ctx, "reprendre_image" if result.reused else "creer_image", {"image_preparee": True})
                         ctx.image_result = result
                         await self._publish_image(ctx, result, send)
                         return
@@ -378,12 +455,19 @@ class EvoCog(commands.Cog):
                         self._remember_reply(ctx, message)
                         return
                 answer = self._local_answer(question, prompt_if_empty)
+                if answer is None and image_only_publication(question, media):
+                    await self.bot.ensure_evo_leadership()
+                    ctx.request_text, ctx.trigger_id = question, trigger_id
+                    answer = await prepare_image_only(ctx)
                 if answer is not None:
                     log.debug("evo local reply trigger_id=%s", trigger_id)
                 else:
                     agent = await self._ready()
 
                     async def image_handler(*, prompt, mode, format, fond_transparent):
+                        if media:
+                            await prepare_media(prompt)
+                            return "Affiche disponible pour l'aperçu à confirmer."
                         images = await self._images_ready()
                         if not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
                             raise EvoError("Le bot doit avoir la permission Joindre des fichiers dans ce salon.")
@@ -396,6 +480,7 @@ class EvoCog(commands.Cog):
                         if not isinstance(result, ImageResult):
                             raise EvoError("Joins une image et précise la retouche souhaitée.")
                         ctx.image_result = result
+                        observed(ctx, "creer_image", {"image_preparee": True})
                         return "L'image a été créée et sera jointe à la réponse."
 
                     ctx.image_handler = image_handler
@@ -406,23 +491,56 @@ class EvoCog(commands.Cog):
                 if ctx.before_publish:
                     ctx.before_publish()
                 check_sources(ctx)
-                if ctx.image_result is not None:
+                extra_image = getattr(ctx, "deferred_image", None)
+                if extra_image is not None and not media and ctx.proposal is None:
+                    try:
+                        await ctx.image_handler(**extra_image)
+                        await ctx.ensure_access()
+                        if ctx.before_publish:
+                            ctx.before_publish()
+                        check_sources(ctx)
+                        await self._publish_image(ctx, ctx.image_result, send)
+                    except (EvoError, TimeoutError, discord.HTTPException) as exc:
+                        failure = clean(exc, 250) if isinstance(exc, EvoError) else "livraison non confirmée"
+                        observed(ctx, "creer_image", {"erreur": failure})
+                        answer = "Illustration incomplète · " + failure + "\n\n" + answer
+                if (media and ctx.proposal is None and not ctx.action_receipt
+                        and (getattr(ctx, "needs_clarification", False) or "?" in answer)):
+                    self._media_followups[ctx.session_key] = MediaFollowup(
+                        question, media, supplied, source_message, token, time.monotonic() + ctx.config.session_seconds,
+                    )
+                    while len(self._media_followups) > ctx.config.max_sessions:
+                        self._media_followups.popitem(last=False)
+                if ctx.image_result is not None and not media and extra_image is None:
                     await self._publish_image(ctx, ctx.image_result, send)
                     return
                 if ctx.proposal is not None:
                     if len(self._proposals) >= 32:
                         raise EvoError("Trop de demandes attendent une confirmation. Réessaie dans deux minutes.")
+                    asset = getattr(ctx, "media_asset", None)
+                    if asset:
+                        pending_bytes = sum(len(existing.ctx.media_asset.image.data)
+                                            for existing in self._proposals.values()
+                                            if getattr(existing.ctx, "media_asset", None))
+                        if pending_bytes + len(asset.image.data) > self._image_sessions.max_bytes:
+                            raise EvoError("Trop d’affiches attendent une confirmation. Réessaie dans deux minutes.")
                     body = getattr(ctx.proposal, "body", "")
-                    if body and not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
+                    if (body or getattr(ctx, "media_asset", None)) and not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
                         raise EvoError("Le bot doit pouvoir joindre des fichiers pour afficher le texte intégral à confirmer.")
                     view = Approval(self, ctx)
-                    self._proposals[user_key] = view
-                    buffer = BytesIO(body.encode("utf-8")) if body else None
-                    file = discord.File(buffer, filename="annonce-a-publier.txt") if buffer is not None else None
+                    add_details(view, ctx)
+                    self._proposals[ctx.session_key] = view
+                    attachments_to_show = []
+                    if body:
+                        attachments_to_show.append(discord.File(BytesIO(body.encode("utf-8")), filename="annonce-a-publier.txt"))
+                    if asset:
+                        attachments_to_show.append(asset.file())
                     try:
                         options = {"view": view}
-                        if file is not None:
-                            options["file"] = file
+                        if len(attachments_to_show) > 1:
+                            options["files"] = attachments_to_show
+                        elif attachments_to_show:
+                            options["file"] = attachments_to_show[0]
                         view.message = await send(ctx.proposal.preview, **options)
                         if not ctx.ephemeral:
                             self._remember_reply(ctx, view.message)
@@ -430,22 +548,30 @@ class EvoCog(commands.Cog):
                         view.discard()
                         raise
                     finally:
-                        if file is not None:
+                        for file in attachments_to_show:
                             file.close()
-                            buffer.close()
+                            file.fp.close()
                     return
                 reply_parts = ()
-                for part in split_messages(output_text(
+                parts = split_messages(output_text(
                     answer, ctx.sources | ctx.text_links, ctx.config.response_chars,
-                )):
+                ))
+                for index, part in enumerate(parts):
                     await self.bot.ensure_evo_leadership()
                     await ctx.ensure_access()
                     if ctx.before_publish:
                         ctx.before_publish()
                     check_sources(ctx)
-                    message = await send(part)
+                    view = details_view(ctx) if index == len(parts) - 1 else None
+                    if view and supports_view(send):
+                        message = await send(part, view=view)
+                    else:
+                        message = await send(part)
                     if not ctx.ephemeral:
                         reply_parts = self._remember_reply(ctx, message, previous_parts=reply_parts)
+                    pending_media = self._media_followups.get(ctx.session_key)
+                    if pending_media is not None and message is not None:
+                        pending_media.message_id = message.id
         except EvoError as exc:
             if ctx.image_result is not None:
                 await send("L'image a été créée mais sa publication n'a pas abouti. "
@@ -471,6 +597,12 @@ class EvoCog(commands.Cog):
             else:
                 await send("Je n'ai pas pu terminer cette recherche. Aucun appel supplémentaire n'est lancé.")
         finally:
+            ctx.prepare_media = None
+            ctx.bind_media = None
+            ctx.image_handler = None
+            ctx.image_result = None
+            if ctx.session_key not in self._proposals or self._proposals[ctx.session_key].ctx is not ctx:
+                ctx.media_asset = None
             if self._active.get(user_key) is task:
                 self._active.pop(user_key, None)
                 self._active_questions.pop(user_key, None)
@@ -497,7 +629,13 @@ class EvoCog(commands.Cog):
             return
         decision = confirmation_choice(question)
         if decision is not None:
-            pending = self._proposals.get((ctx.guild.id, ctx.member.id))
+            matching = [proposal for key, proposal in self._proposals.items() if key[:3] == ctx.session_key[:3]
+                        and (prive is None or proposal.ctx.ephemeral == prive)]
+            pending = matching[0] if len(matching) == 1 else None
+            if len(matching) > 1:
+                await interaction.response.send_message("Plusieurs aperçus attendent ici. Utilise le bouton de l’aperçu voulu.",
+                                                        ephemeral=True, allowed_mentions=NO_MENTIONS)
+                return
             if not pending or not await pending.slash_decision(interaction, decision):
                 await interaction.response.send_message("Aucune proposition active dans ce salon.",
                                                         ephemeral=True, allowed_mentions=NO_MENTIONS)
@@ -533,14 +671,14 @@ class EvoCog(commands.Cog):
         address = re.compile(r"^\s*[ée]vo(?:\s*[,!:?]\s*|\s+|$)", re.I)
         named = address.match(message.content) is not None
         question = address.sub("", mention.sub("", message.content).strip(), count=1).strip()
-        pending = self._proposals.get((message.guild.id, message.author.id))
+        key = (message.guild.id, message.channel.id, message.author.id)
+        pending = self._proposals.get(key)
         decision = confirmation_choice(question)
         dedicated = self.config is not None and message.channel.id in self.config.chat_channels
         if pending and decision is not None and (mentioned or named or dedicated or message.reference):
             if await pending.text_decision(message, decision, addressed=mentioned or named or dedicated):
                 return
         self._purge_references()
-        key = (message.guild.id, message.channel.id, message.author.id)
         previous = self._last_messages.get(key)
         replied = (
             previous is not None and message.reference is not None
@@ -566,9 +704,11 @@ class EvoCog(commands.Cog):
         log.debug("evo message trigger_id=%s mentioned=%s replied=%s",
                   message.id, mentioned, replied)
 
-        async def send(content, *, view=None, file=None):
+        async def send(content, *, view=None, file=None, files=None):
             options = {"view": view} if view is not None else {}
-            if file is not None:
+            if files:
+                options["files"] = files
+            elif file is not None:
                 options["file"] = file
             return await message.reply(content, mention_author=False, allowed_mentions=NO_MENTIONS,
                                        suppress_embeds=True, **options)
@@ -616,9 +756,9 @@ class EvoCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         user_key = (interaction.guild.id, interaction.user.id)
-        proposal = self._proposals.get(user_key)
-        if proposal:
-            proposal.discard()
+        for key, proposal in tuple(self._proposals.items()):
+            if key[0] == interaction.guild.id and key[2] == interaction.user.id:
+                proposal.discard()
         waiting = self._waiting.get(user_key, (None,))[0]
         tasks = {waiting, self._active.get(user_key)} - {None, asyncio.current_task()}
         for task in tasks:
@@ -627,6 +767,9 @@ class EvoCog(commands.Cog):
         if self.agent:
             self.agent.sessions.forget(interaction.guild.id, interaction.user.id)
         self._image_sessions.forget(interaction.guild.id, interaction.user.id)
+        for key in list(self._media_followups):
+            if key[0] == interaction.guild.id and key[2] == interaction.user.id:
+                self._media_followups.pop(key, None)
         clear_member_shares(self.bot, interaction.guild.id, interaction.user.id)
         for key in list(self._last_messages):
             if key[0] == interaction.guild.id and key[2] == interaction.user.id:
@@ -710,6 +853,10 @@ class EvoCog(commands.Cog):
             budget.invalidate()
         self._last_messages.clear()
         self._image_sessions.clear()
+        self._media_followups.clear()
+        from utils.evo_private_flow import cancel_workflows
+
+        await cancel_workflows(self.bot)
         for proposal in tuple(self._proposals.values()):
             proposal.discard()
         clear_shares(self.bot)

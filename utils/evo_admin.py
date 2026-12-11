@@ -13,6 +13,7 @@ import discord
 
 from utils.channel_resolver import _normalize
 from utils.evo_config import EvoError, ids, resolve_console_channel
+from utils.evo_entity_resolver import identifier, resolve_entities
 from utils.evo_messages import utf16_length
 from utils.evo_safety import clean, json_text, validate
 
@@ -179,20 +180,10 @@ def _empty(value):
 
 
 def _pick(items, raw, kind):
-    prefix = {"salon": "#", "membre": "@!?", "rôle": "@&"}[kind]
-    mention = re.fullmatch(rf"<{prefix}([0-9]{{1,20}})>", raw)
-    if mention or raw.isdecimal():
-        identifier = mention[1] if mention else raw
-        matches = [obj for obj in items if str(obj.id) == identifier]
-    elif kind == "rôle" and raw.casefold() == "@everyone":
-        matches = [obj for obj in items if obj.is_default()]
-    else:
-        key = raw.removeprefix("#" if kind == "salon" else "@").casefold()
-        matches = [obj for obj in items if key and (obj.name.casefold() == key or
-                   (kind == "membre" and obj.display_name.casefold() == key))]
-    if len(matches) != 1:
+    match = resolve_entities(items, raw, kind)
+    if match.selected is None:
         raise EvoError(f"Cible ({kind}) absente ou ambiguë. Donne sa mention ou son identifiant Discord.")
-    return matches[0]
+    return match.selected
 
 
 def _label(obj):
@@ -328,7 +319,19 @@ def _reason(ctx, motive=""):
     return f"{base} — {_string(motive, 200)}" if motive else base
 
 
-def _moderate(ctx, data, banned):
+async def _moderation_target(ctx, raw):
+    target = identifier(raw, "membre")
+    if target is None:
+        if getattr(ctx.guild, "chunked", False) is not True:
+            raise EvoError("L’inventaire Discord des membres est partiel. Précise une mention ou un identifiant vérifié.")
+        return _pick(ctx.guild.members, raw, "membre")
+    member = ctx.guild.get_member(target) or await ctx.guild.fetch_member(target)
+    if member is None or member.id != target:
+        raise EvoError("L’identité du membre demandé n’est pas confirmée par Discord.")
+    return member
+
+
+def _moderate(ctx, data, banned, member):
     action, value = data["action"], data["valeur"]
     reason = _reason(ctx, data["motif"])
     if data["motif"] and data["motif"] not in ctx.request_text:
@@ -337,7 +340,6 @@ def _moderate(ctx, data, banned):
     if action == "debannir":
         _empty(value)
         return _label(banned), partial(ctx.guild.unban, banned, reason=reason)
-    member = _pick(ctx.guild.members, data["membre"], "membre")
     data["membre"] = str(member.id)
     if (member.bot or member.id in {ctx.guild.owner_id, ctx.member.id}
             or member.guild_permissions.administrator or any(r.id in _staff_ids(ctx.guild) for r in member.roles)):
@@ -616,14 +618,22 @@ def _change_message(ctx, data, message):
 
 async def _refresh(ctx, name, data):
     targets = {ctx.member.id, ctx.guild.me.id}
+    target_id = None
     if name == "admin_membre" and data["action"] != "debannir":
-        targets.add(_integer(data["membre"], 1, 2 ** 64 - 1))
-    fresh = await asyncio.gather(*(ctx.guild.fetch_member(identifier) for identifier in targets))
-    for member in fresh:
-        cached = ctx.guild.get_member(member.id)
-        if (cached is None or member.roles != cached.roles
-                or member.is_timed_out() != cached.is_timed_out()):
+        target_id = _integer(data["membre"], 1, 2 ** 64 - 1)
+        targets.add(target_id)
+    identifiers = sorted(targets)
+    fresh = await asyncio.gather(*(ctx.guild.fetch_member(identifier) for identifier in identifiers))
+    target = None
+    for expected, member in zip(identifiers, fresh):
+        cached = ctx.guild.get_member(expected)
+        if member is None or member.id != expected or (cached is None and expected != target_id):
+            raise EvoError("Discord ne confirme plus l’identité du membre. Renouvelle ta demande.")
+        if cached is not None and (member.roles != cached.roles or member.is_timed_out() != cached.is_timed_out()):
             raise EvoError("Les droits ont changé. Renouvelle ta demande.")
+        if expected == target_id:
+            target = member
+    return target
 
 
 async def _plan(ctx, name, args, *, refresh=False):
@@ -634,21 +644,24 @@ async def _plan(ctx, name, args, *, refresh=False):
     except (TypeError, ValueError, KeyError, OverflowError):
         raise EvoError("Paramètres d’administration invalides.") from None
     action = data["action"]
-    banned = message = None
+    banned = message = member = None
     if name == "admin_membre" and action == "debannir":
         _permission(ctx, "ban_members")
         identifier = _integer(data["membre"], 1, 2 ** 64 - 1)
         banned = (await ctx.guild.fetch_ban(discord.Object(id=identifier))).user
+    elif name == "admin_membre" and not refresh:
+        _permission(ctx, _MEMBER_RIGHTS[action])
+        member = await _moderation_target(ctx, data["membre"])
     if name == "admin_message" and action != "publier":
         message = await _fetch_message(ctx, data)
     if refresh:
-        await _refresh(ctx, name, data)
+        member = await _refresh(ctx, name, data)
         if name == "admin_permissions":
             await _refresh_permissions(ctx, data)
     await ctx.ensure_access()
     _admit(ctx)
     if name == "admin_membre":
-        detail, operation = _moderate(ctx, data, banned)
+        detail, operation = _moderate(ctx, data, banned, member)
     elif name == "admin_salon":
         detail, operation = _change_channel(ctx, data)
     elif name == "admin_message":
@@ -662,6 +675,8 @@ async def _plan(ctx, name, args, *, refresh=False):
     label = f"{name.removeprefix('admin_')} • {action.replace('_', ' ')}"
     preview = f"{label}\n{detail}"
     fingerprint = [preview, ctx.trigger_id, ctx.request_text]
+    if member is not None:
+        fingerprint.extend([sorted(role.id for role in member.roles), member.is_timed_out()])
     if message:
         fingerprint.extend([message.content, str(message.edited_at), [item.id for item in message.attachments]])
     canonical = {

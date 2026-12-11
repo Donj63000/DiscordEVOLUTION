@@ -27,6 +27,23 @@ _ALLOWED_SOURCES = {
 log = logging.getLogger(__name__)
 
 
+def public_history(channel, guild):
+    if channel is None or getattr(getattr(channel, "guild", None), "id", None) != guild.id:
+        return False
+    parent = channel.parent if isinstance(channel, discord.Thread) else channel
+    if parent is None or isinstance(channel, discord.Thread) and channel.is_private():
+        return False
+    rights = ["view_channel", "read_message_history"]
+    if isinstance(parent, (discord.VoiceChannel, discord.StageChannel)):
+        rights.append("connect")
+    flags = discord.Permissions(**dict.fromkeys(rights, True)).value
+    allowed = channel.permissions_for(guild.default_role)
+    return (all(getattr(allowed, right, False) for right in rights)
+            and not any(getattr(rule, "deny", 0) & flags for rule in getattr(parent, "_overwrites", ()))
+            and not any(getattr(rule, right, None) is False for rule in getattr(parent, "overwrites", {}).values()
+                        for right in rights))
+
+
 def clean(value: object, maximum: int = 400) -> str:
     text = str(value or "")
     text = "".join(c for c in text if c in "\n\t" or (ord(c) >= 32 and c not in "\u200b\u200c\u200d\u202e"))

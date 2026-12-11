@@ -3,7 +3,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -293,14 +293,14 @@ async def test_staff_count_uses_live_member_enumeration(native_ctx):
 
 
 @pytest.mark.asyncio
-async def test_partial_staff_cache_is_not_presented_to_writer_as_an_exact_count(native_ctx):
+async def test_partial_staff_cache_renders_an_observed_count(native_ctx):
     del native_ctx.guild.fetch_members
     planned = PlannedTransport([
         function("membres_role_discord", {"role": "Staff", "recherche": "", "page": 1}),
     ], "Le cache indique Alex, mais le nombre actuel de Staff reste à vérifier.")
     async with native_agent(native_ctx, transport=planned) as (agent, transport, _):
         reads = capture_reads(agent)
-        await agent.answer(native_ctx, "Combien de Staff ?", 1008)
+        rendered = await agent.answer(native_ctx, "Combien de Staff ?", 1008)
         assert reads[0][0] == "membres_role_discord"
         result = reads[0][2]
         assert result["total"] is None
@@ -308,7 +308,8 @@ async def test_partial_staff_cache_is_not_presented_to_writer_as_an_exact_count(
         assert result["verification_complete"] is False
         assert result["cache_utilise"] is True
         assert result["limites"]
-        assert "verification_complete" in sent_data(transport.calls[-1])
+        assert "1 observé" in rendered and "total non vérifié" in rendered
+        assert not transport.calls
 
 
 @pytest.mark.asyncio
@@ -322,15 +323,15 @@ async def test_role_pagination_preserves_every_row_and_reads_the_next_page(nativ
     ], "Voici les rôles de cette page.")
     async with native_agent(native_ctx, transport=planned) as (agent, transport, _):
         reads = capture_reads(agent)
-        await agent.answer(native_ctx, "Liste tous les rôles du serveur", 1009)
+        first_answer = await agent.answer(native_ctx, "Liste tous les rôles du serveur", 1009)
         assert len(reads) == 1
         assert reads[0][0] == "roles_discord"
         first = reads[0][2]
         assert first["page"] == 1 and first["suite"]
         assert len(first["roles"]) == first["taille_page"]
-        assert all(role["nom"] in sent_data(transport.calls[-1]) for role in first["roles"])
+        assert all(role["nom"] in first_answer for role in first["roles"])
         fetches = native_ctx.guild.fetch_roles.await_count
-        await agent.answer(native_ctx, "La suite", 1010)
+        second_answer = await agent.answer(native_ctx, "La suite", 1010)
         assert len(reads) == 2
         assert reads[1][0] == "roles_discord"
         assert reads[1][1]["page"] == 2
@@ -340,7 +341,8 @@ async def test_role_pagination_preserves_every_row_and_reads_the_next_page(nativ
             role["id"] for role in second["roles"]
         )
         assert native_ctx.guild.fetch_roles.await_count > fetches
-        assert all(role["nom"] in sent_data(transport.calls[-1]) for role in second["roles"])
+        assert all(role["nom"] in second_answer for role in second["roles"])
+        assert not transport.calls
         brief = json.dumps(agent.sessions.get(native_ctx.session_key).brief, ensure_ascii=False)
         assert "Role_Page_" not in brief
 
@@ -550,12 +552,12 @@ async def test_discord_mention_and_reply_reach_native_member_roles(native_ctx, m
             await cog.on_message(first)
             first.reply.assert_awaited_once_with(
                 "Tu as le rôle Bleu_Observe.", mention_author=False,
-                allowed_mentions=NO_MENTIONS, suppress_embeds=True,
+                allowed_mentions=NO_MENTIONS, suppress_embeds=True, view=ANY,
             )
             await cog.on_message(following)
             following.reply.assert_awaited_once_with(
                 "Alex possède Staff et Raid_Alex.", mention_author=False,
-                allowed_mentions=NO_MENTIONS, suppress_embeds=True,
+                allowed_mentions=NO_MENTIONS, suppress_embeds=True, view=ANY,
             )
             assert len(transport.calls) == 2
             assert all(not call["tools"] for call in transport.calls)

@@ -61,7 +61,7 @@ def source_message(ctx, identifier, content, reference=None):
 def approval_view(cog, ctx):
     proposal = Approval(cog, ctx)
     proposal.message = NS(id=5000, guild=ctx.guild, channel=ctx.channel, edit=AsyncMock())
-    cog._proposals[(ctx.guild.id, ctx.member.id)] = proposal
+    cog._proposals[ctx.session_key] = proposal
     return proposal
 
 
@@ -88,7 +88,7 @@ async def test_capture_request_previews_in_source_and_publishes_to_the_requested
             rendered = request.reply.await_args.args[0]
             assert "Confirmation requise" in rendered and "<#30>" in rendered and body in rendered
             assert request.reply.await_args.kwargs["mention_author"] is False
-            proposal = cog._proposals[(ctx.guild.id, ctx.member.id)]
+            proposal = cog._proposals[ctx.session_key]
             assert proposal.message is preview and not proposal.ctx.ephemeral
             assert json.loads(proposal.plan.steps[0][1])["target"] == "30"
             approval = source_message(ctx, 6001, "confirme", NS(message_id=5000))
@@ -195,7 +195,7 @@ async def test_reply_to_public_preview_revises_draft_without_publishing(publicat
         request.reply.return_value = preview
         try:
             await cog.on_message(request)
-            original = cog._proposals[(1, 2)]
+            original = cog._proposals[ctx.session_key]
             reply = source_message(ctx, 6002, "Raccourcis ce texte", NS(message_id=preview.id))
             reply.reply.return_value = NS(id=6003, channel=ctx.channel)
             await cog.on_message(reply)

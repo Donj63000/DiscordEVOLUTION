@@ -276,7 +276,7 @@ class ImageService:
         for attachment in supplied:
             await ctx.ensure_access()
             inputs.append(await prepare_attachment(attachment))
-        if not inputs and previous and (intent == "edit" or previous.pending):
+        if not inputs and previous and (intent == "edit" or previous.pending and mode != "generate"):
             ctx.image_requires_history = previous.requires_history
             await ensure_image_access(ctx, previous)
             inputs = list(previous.images)

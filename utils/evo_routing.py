@@ -83,6 +83,26 @@ def _publication_header(instruction: str) -> str:
     return instruction
 
 
+def semantic_publication_args(request, params):
+    from utils.evo_config import EvoError
+
+    _, instruction, _ = _publication_instruction(request)
+    if (request.lstrip().startswith(('"', "'", '«', '“', '‘', '>', '`'))
+            or re.search(r"\b(?:brouillon|sans publier|ne publie pas|ne poste pas|en mp|en privé)\b",
+                         instruction, re.I)):
+        raise EvoError("Cette demande ne permet pas de préparer une publication.")
+    for key in ("salon", "source", "role"):
+        value = params[key].strip()
+        if value and not re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", instruction, re.I):
+            raise EvoError("La destination et les sources doivent venir de ta demande actuelle.")
+    target = params["salon"].strip()
+    if target:
+        mentions = set(re.findall(r"<#[0-9]{1,20}>|(?<!\w)#[\w-]+", instruction))
+        if len(mentions) > 1 or mentions and target not in mentions and "#" + target not in mentions:
+            raise EvoError("Précise un seul salon de destination.")
+    return target, params["source"].strip(), params["role"].strip()
+
+
 def publication_target(question: str) -> str | None:
     if not isinstance(question, str) or not question.strip() or question.lstrip().startswith(('"', "'", '«', '“', '‘', '>', '`')):
         return None
@@ -105,7 +125,7 @@ def publication_target(question: str) -> str | None:
         if not destinations:
             return None
     head = _words(re.split(r"\b(?:dans|sur|à|a)\b", instruction, maxsplit=1, flags=re.I)[0])
-    if (re.search(r"\b(?:images?|photos?|montages?|fichiers?|videos?|documents?|pdf)\b", head)
+    if (re.search(r"\b(?:fichiers?|videos?|documents?|pdf)\b", head)
             and not re.search(r"\b(?:messages?|textes?|annonces?|brouillons?|traductions?)\b", head)):
         return None
     targets = []
@@ -192,7 +212,7 @@ def publication_read_request(question: str) -> str | None:
     )
     query = re.match(_POLITE + r"(?:cherche|chercher|recherche|rechercher|verifie|verifier|consulte|consulter|"
                      r"recupere|recuperer|lis|lire|parcours|parcourir|inspecte|inspecter|regarde|regarder|"
-                     r"quels?|quelles?|qui|combien)\b", key)
+                     r"liste|lister|quels?|quelles?|qui|combien)\b", key)
     mutation = chained and re.match(_POLITE + r"(?:cree|creer|annule|annuler|modifie|modifier|supprime|supprimer|"
                                     r"retire|retirer|ajoute|ajouter|renomme|renommer|attribue|attribuer|"
                                     r"bannis|bannir|exclus|exclure|expulse|expulser|organise|organiser|inscris|inscrire)\b", key)

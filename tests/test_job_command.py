@@ -496,9 +496,10 @@ async def test_clear_console_preserves_persistent_snapshots(job_cog):
     build_root = FakeConsoleMessage("===BOTEVOBUILD=== root revision:12 sha256:exemple")
     build_fragment = FakeConsoleMessage("===BOTEVOBUILD=== blob sha256:exemple part:1/2")
     pinned = FakeConsoleMessage("message épinglé", pinned=True)
+    activity_poster = FakeConsoleMessage("===EVO-AFFICHE-SORTIE=== 40c5876fe6c83b447ba09dbd")
     transient = FakeConsoleMessage("debug temporaire")
     channel = FakeConsoleChannel([
-        persistent, branding, evo_budget, build_root, build_fragment, pinned, transient,
+        persistent, branding, evo_budget, build_root, build_fragment, pinned, activity_poster, transient,
     ])
     job_cog.get_console_channel = AsyncMock(return_value=channel)
 
@@ -510,6 +511,7 @@ async def test_clear_console_preserves_persistent_snapshots(job_cog):
     assert build_root.deleted is False
     assert build_fragment.deleted is False
     assert pinned.deleted is False
+    assert activity_poster.deleted is False
     assert transient.deleted is True
     embed = ctx.sent_messages[-1].embed
     assert "Messages supprimés" in embed.description

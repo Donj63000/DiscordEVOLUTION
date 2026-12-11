@@ -131,15 +131,15 @@ class AdaptiveAgentTests(unittest.IsolatedAsyncioTestCase):
             await agent.answer(context(self.config), "La guilde", 8)
         self.assertEqual(len(self.transport.calls), 2)
         self.assertEqual(self.tools.execute.await_count, 1)
-        self.assertGreater((await self.budget.status())["pending_nano"], 0)
+        self.assertEqual((await self.budget.status())["pending_nano"], 0)
 
     async def test_provider_error_keeps_ambiguous_reservations_without_retry(self):
         agent = self.agent([response([function("guilde", {})]), ProviderError("Indisponible")])
         with self.assertRaises(ProviderError):
             await agent.answer(context(self.config), "La guilde", 9)
         self.assertEqual(len(self.transport.calls), 2)
-        self.assertEqual((await self.budget.status())["calls"], 3)
-        self.assertGreater((await self.budget.status())["pending_nano"], quote(7564, 3000))
+        self.assertEqual((await self.budget.status())["calls"], 2)
+        self.assertEqual((await self.budget.status())["pending_nano"], quote(864, 3000))
 
     async def test_permission_loss_after_verification_prevents_extra_read_and_publication(self):
         ctx = context(self.config)

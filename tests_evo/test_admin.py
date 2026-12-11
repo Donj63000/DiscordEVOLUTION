@@ -37,6 +37,7 @@ def ctx(monkeypatch):
     )
     g.owner_id, g.roles, g.default_role = 7, [default, staff, bot, cosmetic], default
     g.members = []
+    g.chunked = True
     for identifier, name, highest in [(2, "Val", staff), (3, "Alex", default), (99, "Evo", bot)]:
         m = MagicMock(spec=discord.Member)
         m.id, m.name, m.display_name, m.bot = identifier, name, name, identifier == 99
@@ -121,6 +122,38 @@ async def test_ban_verifies_actor_and_preserves_messages(ctx):
     assert target.ban.await_args.kwargs["delete_message_seconds"] == 0
     assert "Staff 2" in target.ban.await_args.kwargs["reason"]
     assert {call.args[0] for call in ctx.guild.fetch_member.await_args_list} == {2, 3, 99}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["Alex", "Alexs", "Aleex"])
+async def test_moderation_rejects_names_when_member_inventory_is_partial(ctx, query):
+    ctx.guild.chunked = False
+    with pytest.raises(EvoError, match="partiel"):
+        await prepare_admin(ctx, "admin_membre", moderation(membre=query))
+    ctx.guild.fetch_member.assert_not_awaited()
+    ctx.guild.get_member(3).ban.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("query", "changed"), [("3", False), ("<@3>", False), ("<@3>", True)])
+async def test_moderation_resolves_an_uncached_id_and_rechecks_at_confirmation(ctx, query, changed):
+    ctx.guild.chunked = False
+    target = ctx.guild.get_member(3)
+    ctx.guild.members.remove(target)
+    ctx.guild.fetch_member.side_effect = lambda uid: target if uid == target.id else ctx.guild.get_member(uid)
+    preview, plan = await prepare_admin(ctx, "admin_membre", moderation(membre=query))
+    assert "Alex (3)" in preview and plan["params"]["membre"] == "3"
+    ctx.guild.fetch_member.assert_awaited_once_with(3)
+    target.ban.assert_not_awaited()
+    if changed:
+        target.roles.append(ctx.guild.roles[-1])
+        with pytest.raises(EvoError, match="changé"):
+            await execute_admin(ctx, "admin_membre", plan)
+        target.ban.assert_not_awaited()
+    else:
+        await execute_admin(ctx, "admin_membre", plan)
+        target.ban.assert_awaited_once()
+    assert [call.args[0] for call in ctx.guild.fetch_member.await_args_list].count(3) == 2
 
 
 @pytest.mark.asyncio

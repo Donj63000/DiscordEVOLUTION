@@ -14,10 +14,12 @@ from utils.command_policy import retired_slash_reason, unavailable_reason
 from utils.evo_admin import is_staff
 from utils.evo_config import EvoError, resolve_console_channel
 from utils.evo_intents import normalized_when, words
-from utils.evo_safety import clean, validate
+from utils.evo_private_flow import PRIVATE_FORMS, run_private_workflow
+from utils.evo_media import check_attachment_rights, validate_asset
+from utils.evo_safety import clean, supplied_text_links, validate
 from utils.slash_catalog import format_arguments, validate_values
 from utils.slash_errors import SlashInputError
-from utils.slash_support import PRIVATE_WORKFLOWS, invoke_from_component, invoke_from_confirmation_message
+from utils.slash_support import PRIVATE_WORKFLOWS, invoke_from_component, invoke_from_confirmation_message, parse_message_reference
 
 
 _MEMBER = frozenset({
@@ -28,12 +30,14 @@ _MEMBER = frozenset({
     "profil voir", "profil rechercher", "profil score", "profil supprimer", "ladder",
     "stats voir", "stats tout", "stats membres", "stats presence",
     "sondage", "close_sondage", "activite aide", "activite liste", "activite info",
+    "ticket", "avis", "profil modifier", "profil importer", "scan",
 })
 _STAFF = frozenset({
     "recrutement", "veteran", "accueil aide", "accueil statut", "accueil relance", "accueil reset",
     "warnings", "resetwarnings", "stats activer", "stats desactiver", "stats reinitialiser",
     "stats messages", "stats modifications", "stats suppressions", "stats reactions", "stats vocal",
     "defenderstatus", "job nettoyer", "organisation-sync", "musique", "annonce-list", "annonce-cancel",
+    "membre supprimer", "clear aide", "clear console",
 })
 _ACTIONS = ("creer", "modifier", "annuler", "rejoindre", "quitter")
 _ACTIVITY_ROUTES = frozenset("activite " + action for action in _ACTIONS)
@@ -111,7 +115,33 @@ def _schemas(routes):
 
 
 def command_schemas(ctx):
-    return _schemas(_routes(ctx))
+    from utils.evo_native import native_schema
+
+    schemas = _schemas(_routes(ctx))
+    native = native_schema(ctx)
+    if native:
+        schemas.append(native)
+    return schemas
+
+
+def command_inventory(ctx, *, page=1, recherche=""):
+    from utils.evo_native import native_commands
+
+    query = words(recherche)
+    rows = {name: (route.description, "commande confirmée") for name, route in _routes(ctx).items()}
+    for name, cmd in native_commands(ctx).items():
+        rows[name] = (cmd.description, "parcours Discord")
+    catalog = ctx.bot.get_cog("SlashCommandsCog")
+    menu = getattr(catalog, "activity_context_menu", None)
+    if menu is not None and "activite creer" in rows:
+        rows[menu.name] = ("Proposer une activité à partir du message sélectionné.", "menu contextuel Discord")
+    selected = [{"commande": name if mode == "menu contextuel Discord" else "/" + name,
+                 "description": clean(description, 100), "parcours": mode}
+                for name, (description, mode) in sorted(rows.items())
+                if not query or query in words(name + " " + description)]
+    start = (page - 1) * 20
+    return {"commandes": selected[start:start + 20], "page": page, "total": len(selected),
+            "suite": start + 20 < len(selected)}
 
 
 def _safe_text(text):
@@ -207,6 +237,15 @@ def _activity_plan(ctx, args):
     if action in {"creer", "modifier", "annuler"}:
         state["destination"] = _publication(ctx, cog._resolve_organisation_channel(ctx.guild))
         label += f" · publication dans <#{state['destination']}>"
+    if getattr(ctx, "media_intent", None) or getattr(ctx, "media_asset", None):
+        if action != "creer":
+            raise EvoError("Cette affiche est prévue pour la création d’une sortie.")
+        target = cog._resolve_organisation_channel(ctx.guild)
+        check_attachment_rights(ctx, target)
+        asset = getattr(ctx, "media_asset", None)
+        if asset:
+            state["affiche"] = asset.digest
+            label += f" · affiche jointe {asset.image.filename}"
     if action in {"modifier", "annuler"}:
         label += " · notification des inscrits et de la liste d’attente"
     if action in {"creer", "modifier"}:
@@ -252,7 +291,7 @@ def _discord_plan(ctx, routes, args):
 
     name = args["commande"]
     route = routes[name]
-    if route.target in PRIVATE_WORKFLOWS and not ctx.ephemeral:
+    if route.target in PRIVATE_WORKFLOWS - {"ticket", "avis", "profil set"} and not ctx.ephemeral:
         raise EvoError("Cette commande demande une réponse privée. Utilise /evo prive:true pour la demander.")
     if len(args["options"]) > len(route.options):
         raise EvoError("Trop de paramètres pour cette commande.")
@@ -261,6 +300,21 @@ def _discord_plan(ctx, routes, args):
         for option, value in zip(route.options, args["options"])
     }
     values = validate_values(route, supplied)
+    if name == "clear console":
+        confirmation = supplied.get("confirmation", "")
+        console = resolve_console_channel(ctx.guild)
+        if (not confirmation or confirmation not in ctx.request_text or console is None
+                or not all(console.permissions_for(who).manage_messages
+                           and console.permissions_for(who).view_channel for who in (ctx.member, ctx.guild.me))):
+            raise EvoError("Le nettoyage exige la confirmation explicite du demandeur et les droits sur la console.")
+    if name == "scan" and values.get("lien") not in supplied_text_links(ctx.request_text):
+        raise EvoError("Le scan nécessite un lien fourni explicitement par le demandeur.")
+    if route.mode == "message_reference":
+        if not _visible(ctx, ctx.channel):
+            raise EvoError("L'historique du salon doit être accessible au membre et au bot.")
+        values["_evo_reference"] = parse_message_reference(
+            values["message"], guild_id=ctx.guild.id, channel_id=ctx.channel.id,
+        )
     if route.mode == "generic":
         arguments = generic_arguments(ctx.bot.get_command(route.target), route, values)
     else:
@@ -335,7 +389,19 @@ def _resolve(ctx, name, args):
 
 async def prepare_command(ctx, name, args):
     await ctx.ensure_access()
+    if name == "commande_native":
+        from utils.evo_native import native_plan
+
+        plan = native_plan(ctx, args)
+        return plan["apercu"], plan
     plan, _, _ = _resolve(ctx, name, args)
+    if name == "commande_sortie" and getattr(ctx, "prepare_media", None):
+        from utils.evo_publication import resolve_destination
+
+        target = await resolve_destination(ctx, plan["etat"]["destination"])
+        await ctx.prepare_media(plan["apercu"])
+        await validate_asset(ctx, target.id)
+        plan, _, _ = _resolve(ctx, name, args)
     return plan["apercu"], plan
 
 
@@ -372,6 +438,11 @@ async def execute_command(ctx, name, args):
         plan, arguments, values = _resolve(ctx, name, args["parametres"])
         if plan != args:
             raise EvoError("La cible ou son état a changé. Vérifie les données et refais ta demande.")
+        if name == "commande_sortie" and args["etat"].get("affiche"):
+            from utils.evo_publication import resolve_destination
+
+            target = await resolve_destination(ctx, args["etat"]["destination"])
+            await validate_asset(ctx, target.id)
         return arguments, values
 
     arguments, values = await revalidate()
@@ -385,16 +456,25 @@ async def execute_command(ctx, name, args):
         key = f"evo:{ctx.guild.id}:{ctx.member.id}:{ctx.trigger_id}"
         values.update(_before_activity_write=guard, _creation_key=key, _membership_key=key,
                       _revision=args["etat"].get("revision"))
-    if interaction is None:
-        result = await invoke_from_confirmation_message(
-            ctx.bot, source, args["cible"], arguments, values=values, private_response=ctx.ephemeral,
-        )
-    else:
-        result = await invoke_from_component(
+        if args["etat"].get("affiche"):
+            values["_media_asset"] = ctx.media_asset
+    async def invoke():
+        private = ctx.ephemeral or args["cible"] in PRIVATE_FORMS
+        if interaction is None:
+            return await invoke_from_confirmation_message(
+                ctx.bot, source, args["cible"], arguments, values=values, private_response=private,
+            )
+        return await invoke_from_component(
             ctx.bot, interaction, args["cible"], arguments, values=values, defer_response=False,
             include_actor_mention=False, followup_only=True,
-            private_response=ctx.ephemeral,
+            private_response=private,
         )
+    if args["cible"] in PRIVATE_FORMS:
+        result = await run_private_workflow(ctx, args["cible"], values, invoke)
+        if isinstance(result, dict):
+            return result
+    else:
+        result = await invoke()
     delivery_failed = getattr(result, "delivery_failed", False)
     if getattr(result, "activity_committed", False):
         message = "Modification enregistrée dans le calendrier."
@@ -402,7 +482,13 @@ async def execute_command(ctx, name, args):
             message += " Vérifie la publication et les notifications avant toute autre action."
         if delivery_failed:
             message += f" Envoi du reçu {delivery} impossible. Vérifie le calendrier."
-        return {"action_effectuee": True, "message": message}
+        receipt = {"action_effectuee": True, "message": message}
+        if args["parametres"].get("action") == "creer":
+            link = getattr(result, "activity_publication_link", None)
+            url = ctx.source(link) if isinstance(link, str) else ""
+            receipt.update(publication_complete=bool(url), sources=[url] if url else [])
+            receipt["message"] += f" Fiche publiée : {url}" if url else " Publication de la fiche en attente de confirmation."
+        return receipt
     if delivery_failed:
         raise EvoError(f"Impossible de transmettre le résultat {delivery}. Vérifie l’état de la commande avant de réessayer.")
     if result is None or result.command_failed or name == "commande_sortie":

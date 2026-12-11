@@ -7,7 +7,7 @@ du parseur d'arguments, du partage ou de tools_round n'est reimplementee.
 import ast
 import asyncio
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import json
 import logging
@@ -100,11 +100,16 @@ def modules(monkeypatch):
         "simulate_batch": simulate_batch, "RUNE_NAMES": RUNE_NAMES,
         "requested_rune": requested_rune, "session_advice": session_advice,
     })
+    trace = load_original(
+        monkeypatch, "_exo_review_trace", "utils/evo_trace.py", {"RequestTrace", "_trace", "selected", "observed"},
+        {"dataclass": dataclass, "field": field, "clean": safety.clean, "log": logging.getLogger(__name__)},
+    )
     agent_module = load_original(
         monkeypatch, "_exo_review_agent", "utils/evo_agent.py", {"EvoAgent"},
         {"asyncio": asyncio, "json": json, "inspect": inspect, "EvoError": error,
          "MUTATING_TOOLS": tools.MUTATING_TOOLS, "bounded_json": safety.bounded_json,
          "NATIVE_READS": native.NATIVE_READS,
+         "trace_selected": trace.selected, "observed": trace.observed,
          "json_text": safety.json_text, "log": logging.getLogger(__name__)},
         method="tools_round",
     )

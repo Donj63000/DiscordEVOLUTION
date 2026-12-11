@@ -39,6 +39,9 @@ async def delete_invocation_message(ctx, **kwargs):
 
 async def notify_private_workflow(ctx):
     """Je confirme l'ouverture des MP sans laisser le menu Discord en attente."""
+    opened = (getattr(ctx, "slash_values", {}) or {}).get("_evo_private_opened")
+    if isinstance(opened, asyncio.Event):
+        opened.set()
     if getattr(ctx, "interaction", None) is not None and not getattr(ctx, "response_count", 0):
         try:
             await ctx.send("📩 La conversation privée est ouverte. Regarde tes messages privés.", ephemeral=True)
@@ -375,6 +378,8 @@ async def _invoke_confirmed(bot, command, source, actor, arguments, values, *, i
     message.content = f"/{command.qualified_name} {arguments}"
     if interaction is None:
         message.reference = None
+    if (values or {}).get("_evo_reference") is not None:
+        message.reference = values["_evo_reference"]
     members = {actor.id: actor} if include_actor_mention else {}
     members.update({value.id: value for value in (values or {}).values() if isinstance(value, discord.Member)})
     message.mentions = list(members.values())

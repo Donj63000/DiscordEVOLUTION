@@ -140,7 +140,7 @@ async def test_complete_long_publication_preview_is_attached_in_same_conversatio
     assert row.files == [("annonce-a-publier.txt", body.encode("utf-8"))]
     assert row.options["file"].fp.closed
     assert row.message.channel.id == request.channel.id
-    assert delivery.cog._proposals[(1, 2)].message is row.message
+    assert delivery.cog._proposals[delivery.ctx.session_key].message is row.message
 
 
 @pytest.mark.asyncio

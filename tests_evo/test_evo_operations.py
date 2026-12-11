@@ -87,7 +87,7 @@ async def test_discord_read_with_time_range_and_no_cross_scope_memory():
         bot, transport = engine(current.config, budget, response([query]), answer("Blop cette semaine."))
         result = await bot.answer(current, "Résume les discussions sur le Blop du Discord depuis une semaine", 300)
         assert "7 j" in result and "2/2" in result
-        assert [s["name"] for s in transport.calls[0]["tools"]] == ["actualites_discord"]
+        assert {s["name"] for s in transport.calls[0]["tools"]} == {"actualites_discord", "decouvrir_outils"}
         assert not transport.calls[-1]["tools"] and "secret interne" not in json_text(transport.calls)
         assert not bot.sessions.items
     finally:

@@ -24,6 +24,7 @@ from utils.evo_routing import is_writing_request, publication_target
 from utils.evo_publication import PUBLICATION_TOOL, execute_publication, prepare_publication
 from utils.evo_safety import clean, json_text, output_text, parse_arguments
 from utils.evo_tools import number, text, tool
+from utils.evo_trace import details_view, observed, selected
 
 log = logging.getLogger(__name__)
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -174,6 +175,17 @@ def _inventory(ctx, recherche, page):
 
 
 async def discord_read(ctx, name, arguments):
+    selected(ctx, name)
+    try:
+        result = await _read(ctx, name, arguments)
+    except (EvoError, TimeoutError):
+        observed(ctx, name, {"erreur": "Consultation interrompue"})
+        raise
+    observed(ctx, name, result)
+    return result
+
+
+async def _read(ctx, name, arguments):
     await ctx.ensure_access()
     if name == "actualites_discord":
         result = await guild_digest(ctx, **arguments)
@@ -214,6 +226,18 @@ class Proposal:
     body: str = ""
 
 
+async def prepare_image_only(ctx):
+    from utils.evo_publication import resolve_destination
+
+    channel = await resolve_destination(ctx, ctx.media_intent["destination"])
+    ctx.publication_target = str(channel.id)
+    ctx.image_only = True
+    name = PUBLICATION_TOOL["name"]
+    call = {"name": name, "arguments": json_text({"salon": str(channel.id), "texte": ""})}
+    selected(ctx, name)
+    return await prepare_proposal(ctx, [call], {name: PUBLICATION_TOOL})
+
+
 async def prepare_proposal(ctx, calls, offered):
     if not calls or len(calls) > min(3, ctx.config.max_tools):
         raise EvoError("Précise au maximum trois actions administratives ou une commande à la fois.")
@@ -222,6 +246,9 @@ async def prepare_proposal(ctx, calls, offered):
     steps, previews, body = [], [], ""
     for call in calls:
         name = call["name"]
+        media = getattr(ctx, "media_intent", None)
+        if media and name != ("commande_sortie" if media["operation"] == "activite" else PUBLICATION_TOOL["name"]):
+            raise EvoError("Cette opération ne correspond pas à la demande avec affiche.")
         if name not in offered or not (name.startswith(("admin_", "commande_")) or name == PUBLICATION_TOOL["name"]):
             raise EvoError("Opération indisponible pour ce membre ou dans ce salon.")
         await ctx.ensure_access()
@@ -260,7 +287,7 @@ class Approval(discord.ui.View):
         self.ctx = ctx
         self.plan = ctx.proposal
         self.version = cog._state_version
-        self.key = ctx.guild.id, ctx.member.id
+        self.key = ctx.session_key
         self.deadline = time.monotonic() + 120
         self.message = None
         self.claimed = False
@@ -269,6 +296,8 @@ class Approval(discord.ui.View):
     def discard(self):
         if self.cog._proposals.get(self.key) is self:
             self.cog._proposals.pop(self.key)
+        if not self.claimed:
+            self.ctx.media_asset = None
         self.stop()
 
     async def on_timeout(self):
@@ -282,7 +311,7 @@ class Approval(discord.ui.View):
 
     def _valid(self, member_id):
         return (not self.claimed and not self.is_finished() and self.message is not None
-                and self.cog._proposals.get(self.key) is self and self.key[1] == member_id
+                and self.cog._proposals.get(self.key) is self and self.key[2] == member_id
                 and self.version == self.cog._state_version and time.monotonic() < self.deadline)
 
     def _authorized(self, interaction):
@@ -291,7 +320,9 @@ class Approval(discord.ui.View):
                 and interaction.channel_id == (self.message.channel.id if self.direct else self.ctx.channel.id)
                 and getattr(interaction.message, "id", None) == self.message.id)
 
-    def _claim(self):
+    def _claim(self, approve=True):
+        if not approve:
+            self.ctx.media_asset = None
         self.claimed = True
         self.discard()
 
@@ -306,7 +337,11 @@ class Approval(discord.ui.View):
         elif (message.guild.id != self.key[0] or message.channel.id != self.ctx.channel.id
               or (reply_to != self.message.id and (not addressed or reply_to is not None))):
             return False
-        self._claim()
+        if approve and self.plan.steps[0][0] == "commande_native":
+            await message.reply("Utilise le bouton de confirmation sur l’aperçu pour ouvrir le parcours Discord.",
+                                mention_author=False, allowed_mentions=NO_MENTIONS)
+            return True
+        self._claim(approve)
         if not approve:
             await self.message.edit(content="Proposition annulée. Aucune action effectuée.", view=None,
                                     allowed_mentions=NO_MENTIONS)
@@ -315,14 +350,20 @@ class Approval(discord.ui.View):
                                 allowed_mentions=NO_MENTIONS)
         source = message if message.guild is not None else self.ctx.origin_message
         summary = await self.execute(None, source)
-        await self.message.edit(content=summary, view=None, allowed_mentions=NO_MENTIONS)
+        await self.message.edit(content=summary, view=details_view(self.ctx), allowed_mentions=NO_MENTIONS)
         return True
 
     async def slash_decision(self, interaction, approve):
         if (not self._valid(interaction.user.id) or interaction.guild_id != self.key[0]
                 or interaction.channel_id != self.ctx.channel.id):
             return False
-        self._claim()
+        if approve and self.plan.steps[0][0] == "commande_native":
+            await interaction.response.send_message(
+                "Utilise le bouton de confirmation sur l’aperçu pour ouvrir le parcours Discord.",
+                ephemeral=True, allowed_mentions=NO_MENTIONS,
+            )
+            return True
+        self._claim(approve)
         await interaction.response.defer(ephemeral=self.ctx.ephemeral, thinking=True)
         if not approve:
             summary = "Proposition annulée. Aucune action effectuée."
@@ -337,7 +378,7 @@ class Approval(discord.ui.View):
                 summary = await self.execute(current)
         await interaction.edit_original_response(content=summary, allowed_mentions=NO_MENTIONS)
         try:
-            await self.message.edit(content=summary, view=None, allowed_mentions=NO_MENTIONS)
+            await self.message.edit(content=summary, view=details_view(self.ctx), allowed_mentions=NO_MENTIONS)
         except discord.DiscordException:
             log.debug("evo closed confirmation message unavailable")
         return True
@@ -347,7 +388,12 @@ class Approval(discord.ui.View):
             await interaction.response.send_message("Cette confirmation ne t’appartient pas ou a expiré.",
                                                     ephemeral=True, allowed_mentions=NO_MENTIONS)
             return
-        self._claim()
+        if approve and self.plan.steps[0][0] == "commande_native":
+            from utils.evo_native import confirm_native
+
+            if await confirm_native(self, interaction):
+                return
+        self._claim(approve)
         await interaction.response.defer()
         if not approve:
             await interaction.edit_original_response(content="Proposition annulée. Aucune action effectuée.",
@@ -357,11 +403,12 @@ class Approval(discord.ui.View):
                                                  view=None, allowed_mentions=NO_MENTIONS)
         summary = (await self.execute(None, self.ctx.origin_message) if self.direct
                    else await self.execute(interaction))
-        await interaction.edit_original_response(content=summary, view=None, allowed_mentions=NO_MENTIONS)
+        await interaction.edit_original_response(content=summary, view=details_view(self.ctx), allowed_mentions=NO_MENTIONS)
 
     async def execute(self, interaction, confirmation_message=None):
         receipts, sources = [], set()
         for index, (name, encoded) in enumerate(self.plan.steps, 1):
+            selected(self.ctx, name)
             try:
                 async with asyncio.timeout(90):
                     await self.ctx.bot.ensure_evo_leadership()
@@ -370,7 +417,7 @@ class Approval(discord.ui.View):
                         raise EvoError("La session a expiré. Étape non exécutée.")
                     guild = self.ctx.bot.get_guild(self.key[0])
                     channel = guild.get_channel_or_thread(self.ctx.channel.id) if guild else None
-                    member = guild.get_member(self.key[1]) if guild else None
+                    member = guild.get_member(self.key[2]) if guild else None
                     if channel is None or member is None:
                         raise EvoError("Le salon ou le membre n’est plus accessible.")
                     fresh = self.cog._context(guild, channel, member)
@@ -381,6 +428,8 @@ class Approval(discord.ui.View):
                     fresh.origin_message = self.ctx.origin_message
                     fresh.confirmation_message = confirmation_message
                     fresh.publication_target = getattr(self.ctx, "publication_target", "")
+                    fresh.media_asset = getattr(self.ctx, "media_asset", None)
+                    fresh.media_intent = getattr(self.ctx, "media_intent", None)
                     if name == PUBLICATION_TOOL["name"] and self.ctx.before_publish:
                         access = fresh.ensure_access
                         guard = self.ctx.before_publish
@@ -392,6 +441,7 @@ class Approval(discord.ui.View):
                         fresh.ensure_access = checked_access
                     await fresh.ensure_access()
                     if name == PUBLICATION_TOOL["name"]:
+                        fresh.revalidate_publication_source = getattr(self.ctx, "revalidate_publication_source", None)
                         result = await execute_publication(fresh, json.loads(encoded))
                         for url in result.get("sources", ()):
                             validated = fresh.source(url)
@@ -403,24 +453,31 @@ class Approval(discord.ui.View):
                         result = await execute_admin(fresh, name, json.loads(encoded))
                     else:
                         result = await execute_command(fresh, name, json.loads(encoded))
+                    observed(self.ctx, name, result)
+                    for url in result.get("sources", ()):
+                        if fresh.source(url):
+                            sources.add(url)
                     detail = result.get("message") or result.get("detail")
                     if not detail:
                         raise EvoError("Aucun reçu disponible. Vérifie le résultat avant de recommencer.")
                     receipts.append(f"{index}. {clean(detail, 1400 if name == PUBLICATION_TOOL['name'] else 450)}")
                     log.info("evo confirmation guild=%s actor=%s trigger=%s tool=%s step=%s",
-                             self.key[0], self.key[1], fresh.trigger_id, name, index)
-                    if result.get("action_effectuee") is False:
+                             self.key[0], self.key[2], fresh.trigger_id, name, index)
+                    if result.get("action_effectuee") is False or result.get("resultat_incertain") or result.get("publication_complete") is False:
                         break
             except EvoError as exc:
+                observed(self.ctx, name, {"erreur": "Opération interrompue"})
                 receipts.append(f"{index}. {clean(exc, 400)}")
                 break
             except Exception as exc:
+                observed(self.ctx, name, {"resultat_incertain": True})
                 log.warning("evo action uncertain type=%s trigger=%s tool=%s", type(exc).__name__,
                             self.ctx.trigger_id, name)
                 receipts.append(f"{index}. Résultat incertain. Vérifie sur Discord avant toute nouvelle demande.")
                 break
         if len(receipts) < len(self.plan.steps):
             receipts.append("Étapes suivantes non lancées.")
+        self.ctx.media_asset = None
         return output_text("\n".join(receipts), sources, 1800)
 
     @discord.ui.button(label="Confirmer", style=discord.ButtonStyle.success)

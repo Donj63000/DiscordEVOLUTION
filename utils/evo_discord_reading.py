@@ -33,7 +33,7 @@ NATIVE_READS = {
                 "nom ou ID pour cibler. Lecture disponible aux membres. Première page 1.",
                 {"recherche": _text(), "page": _PAGE}),
         _schema("membres_role_discord", "Membres portant un rôle précis, avec effectif vérifié ou limite explicite. "
-                "role par nom exact, mention de rôle ou ID. recherche filtre les membres. Première page 1.",
+                "role par nom même approximatif, mention ou ID. recherche filtre les membres. Première page 1.",
                 {"role": _text(), "recherche": _text(), "page": _PAGE}),
         _schema("membres_discord", "Recherche dans les membres Discord actuels, paginée. recherche vide pour tous. "
                 "Indique la couverture réelle, ne confonds pas cache incomplet et absence. Première page 1.",
@@ -46,6 +46,14 @@ NATIVE_READS = {
                 {"salon": _text()}),
         _schema("serveur_discord", "Identité, présentation et effectifs Discord du serveur. "
                 "Les données absentes ou approximatives sont explicitement signalées.", {}),
+        _schema("membres_ecriture_discord", "Qui peut écrire dans ce salon : permissions effectives des membres, "
+                "y compris les exceptions individuelles. Première page 1.", {"salon": _text(), "page": _PAGE}),
+        _schema("annonces_discord", "Annonces accessibles du serveur par salon, vide pour tous. Première page 1.",
+                {"salon": _text(), "page": _PAGE}),
+        _schema("inscriptions_activite", "Inscriptions à une activité publiée, par ID ou titre. Première page 1.",
+                {"activite": _text(), "page": _PAGE}),
+        _schema("activites_serveur", "Calendrier paginé des sorties accessibles. Filtre vide pour tout.",
+                {"recherche": _text(), "jours": {"type": "integer", "minimum": 1, "maximum": 60}, "page": _PAGE}),
     )
 }
 _ACTIONS = re.compile(r"\b(?:bannis|bannir|expulse|kick|isole|mute|demute|renomme|verrouille|"
@@ -142,6 +150,16 @@ def native_plan(question, cursor=None):
 async def read_native(ctx, name, params):
     from utils import evo_discord_info
 
+    if name in {"annonces_discord", "inscriptions_activite", "activites_serveur"}:
+        from utils import evo_guild_content
+        provider = {"annonces_discord": evo_guild_content.announcements,
+                    "inscriptions_activite": evo_guild_content.activity_members,
+                    "activites_serveur": evo_guild_content.activities}[name]
+        await ctx.ensure_access()
+        result = await provider(ctx, **params)
+        await ctx.ensure_access()
+        return result
+
     functions = {
         "membre_discord": evo_discord_info.member_info,
         "roles_discord": evo_discord_info.roles_info,
@@ -151,6 +169,8 @@ async def read_native(ctx, name, params):
         "salon_discord": evo_discord_info.channel_info,
         "serveur_discord": evo_discord_info.guild_info,
     }
+    if name == "membres_ecriture_discord":
+        functions[name] = evo_discord_info.channel_writers
     if name not in functions:
         raise EvoError("Lecture Discord non disponible.")
     await ctx.ensure_access()
@@ -170,7 +190,7 @@ def encode_native(value):
 def remember_native(evidence):
     for item in reversed(evidence):
         name, result = item.get("outil"), item.get("resultat")
-        if name not in NATIVE_READS or not isinstance(result, dict) or result.get("erreur") or result.get("a_preciser"):
+        if name not in NATIVE_READS or not isinstance(result, dict) or result.get("erreur") or "a_preciser" in result:
             continue
         try:
             params = json.loads(item["parametres"])
@@ -199,3 +219,71 @@ def native_footer(evidence):
         if result.get("cache_utilise"):
             lines.append("Données du cache. Leur état actuel n'a pas pu être entièrement revérifié.")
     return "\n".join(dict.fromkeys(clean(line, 200) for line in lines))
+
+
+def role_list_target(question):
+    head = re.split(r"\s*(?:[,;]|\bpuis\b|\bensuite\b|\bet\s+(?:crée|publie|génère|poste|envoie)\b)",
+                    question, maxsplit=1, flags=re.I)[0].strip(" ?.!")
+    mention = re.search(r"<@&[0-9]{1,20}>", head)
+    if mention:
+        return mention[0]
+    target = re.search(
+        r"\b(?:membres?\s+(?:(?:avec|ayant|qui (?:ont|portent))\s+(?:le\s+)?r[oô]le\s+|"
+        r"(?:du|des)\s+)?|(?:qui (?:sont les|possède le rôle)|combien de|liste les)\s+)(.+)$",
+        head, re.I,
+    )
+    if not target:
+        return None
+    name = re.sub(r"\s+(?:avons[- ]nous|sur (?:le|notre) serveur)$", "", target[1], flags=re.I).strip()
+    if (not name or len(name) > 120 or len(name.split()) > 6 or
+            re.search(r"\b(?:qui|que|serveur|guilde|discord|de la|discussions?|messages?|métiers?|"
+                      r"activités?|sorties?|rôles?|permissions?|sommes|membres?)\b", name, re.I)):
+        return None
+    return name
+
+
+def verified_fact(result):
+    return (isinstance(result, dict) and bool(result) and "erreur" not in result
+            and "a_preciser" not in result and "clarification" not in result)
+
+
+def render_native_list(name, result, question, maximum):
+    from utils.evo_messages import utf16_length
+
+    fields = {
+        "membres_role_discord": ("membres", "Membres du rôle"),
+        "membres_ecriture_discord": ("membres", "Membres pouvant écrire dans"),
+        "inscriptions_activite": ("membres", "Inscriptions à"),
+        "membres_discord": ("membres", "Membres Discord"),
+        "roles_discord": ("roles", "Rôles Discord"),
+        "salons_discord": ("salons", "Salons Discord"),
+    }
+    if name not in fields or not verified_fact(result):
+        return None
+    field, title = fields[name]
+    rows = result.get(field)
+    if not isinstance(rows, list):
+        return None
+    target = result.get("role") or result.get("salon") or result.get("activite")
+    if isinstance(target, dict):
+        target = target.get("nom") or target.get("titre")
+    if target:
+        title += " « " + clean(target, 100).replace("\n", " ") + " »"
+    total = result.get("total")
+    count = (f"{total} au total" if result.get("verification_complete") and type(total) is int
+             else f"{result.get('nombre_observe', len(rows))} observé(s), total non vérifié")
+    header = f"{title} — {count}."
+    footer = native_footer([{"outil": name, "resultat": result}])
+    lines = []
+    count_only = bool(re.search(r"\b(?:combien|effectif|nombre|decompte)\b", search_key(question)))
+    if not count_only:
+        for row in rows:
+            label = (row.get("nom") or row.get("nom_utilisateur") or row.get("id")) if isinstance(row, dict) else row
+            if label is None:
+                continue
+            line = "• " + clean(label, 100).replace("\n", " ")
+            if utf16_length("\n".join([header, *lines, line, footer])) + 90 > maximum:
+                lines.append(f"Affichage limité à {len(lines)} entrées sur les {len(rows)} de cette page.")
+                break
+            lines.append(line)
+    return "\n".join(filter(None, [header, *lines, footer]))

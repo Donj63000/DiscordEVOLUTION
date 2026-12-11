@@ -192,7 +192,7 @@ async def test_private_slash_reads_only_public_facts_and_drops_private_history(p
                                "SORTIE_STAFF_CONFIDENTIELLE", "SECRET_CALENDRIER_PRIVE"):
                     assert secret not in supplied
             assert "Donjon Bworker public" in sent_data(transport.calls[1])
-            proposal = cog._proposals[(1, 2)]
+            proposal = cog._proposals[ctx.session_key]
             assert proposal.ctx.ephemeral and proposal.message is preview
             assert json.loads(proposal.plan.steps[0][1])["target"] == "30"
             assert not publication.sent

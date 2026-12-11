@@ -13,7 +13,8 @@ import discord
 from utils.datetime_utils import PARIS
 from utils.dofus_wiki import search_key
 from utils.evo_config import EvoError, resolve_console_channel
-from utils.evo_safety import ToolContext, clean, json_text
+from utils.evo_entity_resolver import resolve_entities
+from utils.evo_safety import ToolContext, clean, json_text, public_history
 
 _MAX_BYTES = 9500
 _MAX_CHANNELS = 150
@@ -89,13 +90,9 @@ def _allowed(ctx, channel, excluded_ids, excluded_names):
     member = ctx.guild.get_member(ctx.member.id)
     if member is None or member.bot or ctx.guild.me is None:
         return False
-    subjects = [member, ctx.guild.me]
-    if not ctx.ephemeral:
-        subjects.append(ctx.guild.default_role)
-        if any(getattr(rule, right, None) is False
-               for rule in getattr(base, "overwrites", {}).values() for right in rights):
-            return False
-    for subject in subjects:
+    if not ctx.ephemeral and not public_history(channel, ctx.guild):
+        return False
+    for subject in (member, ctx.guild.me):
         perms = channel.permissions_for(subject)
         if not all(getattr(perms, right, False) for right in rights):
             return False
@@ -130,16 +127,10 @@ def _select(channels, raw):
     label = raw.strip()
     if not label:
         return sorted(channels, key=lambda c: getattr(c, "last_message_id", None) or 0, reverse=True)
-    match = re.fullmatch(r"<#([0-9]+)>|#?([0-9]+)", label)
-    if match:
-        identifier = match[1] or match[2]
-        selected = [c for c in channels if str(c.id) == identifier]
-    else:
-        name = search_key(label)
-        selected = [c for c in channels if name and search_key(c.name) == name]
-    if len(selected) != 1:
+    match = resolve_entities(channels, label.removeprefix("#"), "salon")
+    if match.selected is None:
         raise EvoError("Salon absent, ambigu ou non accessible ici. Indique sa mention exacte.")
-    return selected
+    return [match.selected]
 
 
 def _excerpt(ctx, channel, message, terms):

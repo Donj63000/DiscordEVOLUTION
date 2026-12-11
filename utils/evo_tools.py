@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import logging
@@ -136,6 +135,8 @@ TOOLS = [
          {}, "guild"),
     tool("aide_bot", "Commandes disponibles pour les membres. N'exécute aucune commande.",
          {}, "both"),
+    tool("catalogue_commandes", "Commandes disponibles sur ce serveur avec ce demandeur, "
+         "filtre facultatif, première page 1.", {"recherche": text(), "page": number(1, 200)}, "both"),
     tool("consulter_site", "Lecture publique ciblée (2 pages max) si les API ne suffisent pas ou sur demande. "
          "Adresse fournie par le membre, un outil ou une page déjà lue. Départs : "
          "https://wiki.moon-bot.io/ et https://www.dofus-retro.com/fr ; articles du Support Ankama marqués RETRO. "
@@ -156,6 +157,12 @@ MUTATING_TOOLS = frozenset({
     "poser_rune", "inscrire_activite", "desinscrire_activite", "definir_mon_metier", "supprimer_mon_metier",
     "creer_activite",
 })
+
+
+def available_schemas():
+    builds = build_flag("BUILD_AI_ENABLED") and build_available()
+    return {name: definition["schema"] for name, definition in BY_NAME.items()
+            if builds or name not in BUILD_TOOL_NAMES}
 
 
 def schemas_for(question: str, *, current_request: str | None = None) -> list[dict]:
@@ -197,12 +204,16 @@ def schemas_for(question: str, *, current_request: str | None = None) -> list[di
             selected.update(names)
     if native_question(request):
         selected.update(NATIVE_READS)
+    elif not is_general_question(request) and not selected.intersection({
+            "sources_drop", "monstre", "fiche_objet", "guide_fm",
+    }):
+        selected.update({"membre_discord", "membres_role_discord", "membres_ecriture_discord"})
     if selected.intersection({"sources_drop", "monstre", "fiche_objet", "guide_fm"}) or re.search(
         r"\b(?:site|sites|web|source|sources|officiel|officielles|actualite|actualites|mise a jour)\b", key,
     ):
         selected.add("consulter_site")
-    if not selected and (requires_evidence(request) or not is_general_question(request)):
-        selected = set(BY_NAME)
+    if not is_general_question(request) and not selected.difference(NATIVE_READS):
+        selected.update({"guilde", "membre", "fiche_objet", "sources_drop", "activites", "artisans"})
     if build_flag("BUILD_AI_ENABLED") and build_available():
         if re.search(r"\b(?:builds?|stuffs?|dofusbook|equiper|equipements?)\b", key):
             selected.update(BUILD_TOOL_NAMES)
@@ -764,24 +775,8 @@ class EvoTools:
         return fm_guide(sujet)
 
     async def do_guilde(self, ctx):
-        channels = [
-            {"nom": c.name, "reference": f"<#{c.id}>"}
-            for c in getattr(ctx.guild, "text_channels", ())
-            if c.permissions_for(ctx.guild.default_role).view_channel and ctx.readable_here(c)
-        ][:12]
-        result = {
-            "nom": ctx.guild.name, "description": clean(getattr(ctx.guild, "description", ""), 500),
-            "nombre_membres_discord": getattr(ctx.guild, "member_count", None),
-            "salons_publics": channels,
-            "note": "Le nombre Discord peut inclure les bots. Aucun historique privé consulté.",
-        }
-        members = getattr(ctx.guild, "members", ())
-        if (getattr(ctx.guild, "chunked", False)
-                and len(members) == result["nombre_membres_discord"]):
-            result["nombre_bots"] = sum(bool(member.bot) for member in members)
-            result["nombre_humains"] = len(members) - result["nombre_bots"]
-        log.debug("evo guild count available=%s", result["nombre_membres_discord"] is not None)
-        return result
+        from utils.evo_discord_info import guild_overview
+        return await guild_overview(ctx)
 
     async def do_connaissances_guilde(self, ctx, question):
         path = Path(ctx.config.knowledge_path)
@@ -933,47 +928,8 @@ class EvoTools:
         }
 
     async def do_activites(self, ctx, recherche, jours):
-        cog = ctx.bot.get_cog("ActiviteCog")
-        if cog is None or not getattr(cog, "initialized", False):
-            raise EvoError("Le calendrier des activités n'est pas encore disponible.")
-        now = datetime.now(timezone.utc)
-        end = now + timedelta(days=jours)
-        rows = []
-        for event_id, event in cog.events_for_guild(ctx.guild.id).items():
-            if event.get("cancelled") or not event.get("message_id"):
-                continue  # Ne révèle pas les brouillons.
-            channel = ctx.guild.get_channel(int(event.get("channel_id") or 0))
-            if not ctx.readable_here(channel):
-                continue
-            try:
-                starts = datetime.fromisoformat(event["starts_at"])
-            except (KeyError, ValueError):
-                continue
-            if starts.tzinfo is None or not now <= starts <= end:
-                continue
-            if recherche and search_key(recherche) not in search_key(event.get("titre", "")):
-                continue
-            participants = event.get("participants", [])
-            creator = ctx.guild.get_member(int(event.get("creator_id") or 0))
-            capacity = event.get("capacity", 8)
-            if type(capacity) is not int or capacity < 0:
-                capacity = None
-            rows.append({
-                "identifiant": str(event_id), "titre": event.get("titre"), "date": starts.isoformat(),
-                "description": clean(event.get("description"), 300),
-                "createur": creator.display_name if creator else "non renseigné",
-                "inscrits": len(participants), "capacite": capacity,
-                "places_restantes": max(0, capacity - len(participants)) if capacity is not None else None,
-                "deja_inscrit": any(str(uid) == str(ctx.member.id) for uid in participants),
-                "membres": [
-                    m.display_name for uid in participants[:12]
-                    if (m := ctx.guild.get_member(int(uid))) is not None
-                ],
-                "source": f"https://discord.com/channels/{ctx.guild.id}/{channel.id}/{event['message_id']}",
-            })
-        rows.sort(key=lambda row: row["date"])
-        log.debug("evo public activities listed count=%s days=%s", len(rows), jours)
-        return {"activites": rows[:8], "horizon_jours": jours, "note": "Activités publiées seulement ; aucune inscription effectuée."}
+        from utils.evo_guild_content import activities
+        return await activities(ctx, recherche, jours)
 
     async def do_creer_activite(self, ctx, titre, quand, description, lieu, capacite, duree_minutes):
         from utils.evo_actions import create_activity
@@ -1018,22 +974,12 @@ class EvoTools:
         }
 
     async def do_aide_bot(self, ctx):
-        roots = {"objet", "recette", "equipement", "monstre", "exo", "job", "membre", "profil", "activite", "aide", "evo"}
-        forbidden = {"del", "delete", "reset", "supprimer", "annuler", "modifier", "gerer", "publier"}
-        rows = []
-        for command in ctx.bot.tree.walk_commands():
-            parts = command.qualified_name.split()
-            if parts[0] in roots and not forbidden.intersection(parts):
-                rows.append({"commande": "/" + command.qualified_name, "description": clean(command.description, 100)})
-        return {
-            "commandes": rows[:18],
-            "capacites_evo": (
-                "Consultations, liste des métiers et recherche d'artisans si l'annuaire est autorisé ; "
-                "si activées, actions demandées sur tes propres métiers, inscriptions "
-                "et simulation /exo partagée. Synthèses, commandes et sorties selon tes droits. Administration réservée au Staff via /evo privé."
-            ),
-            "web": "Deux pages publiques ciblées au maximum, Moon-Bot et sources officielles Dofus Rétro. Recherche Internet sourcée disponible seulement si EVO_WEB_SEARCH_ENABLED=1 et budget autorisé.",
-        }
+        from utils.evo_commands import command_inventory
+        return command_inventory(ctx)
+
+    async def do_catalogue_commandes(self, ctx, recherche, page):
+        from utils.evo_commands import command_inventory
+        return command_inventory(ctx, recherche=recherche, page=page)
 
     async def do_rechercher_web(self, ctx, requete, perimetre):
         if not ctx.config.web_search_enabled:

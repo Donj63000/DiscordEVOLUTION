@@ -362,6 +362,8 @@ async def test_newest_broken_snapshot_blocks_restore_instead_of_loading_old_data
     bot = SimpleNamespace(user=object())
     older = FakeMessage(bot.user, '===BOTACTIVITES===\n```json\n{"events": {}}\n```')
     newer = FakeMessage(bot.user, '===BOTACTIVITES===\n```json\nbroken\n```')
+    older.id, newer.id = 100, 101
+    older.created_at = newer.created_at = NOW
     channel = FakeConsoleChannel([newer, older])
     with pytest.raises(ActivityError):
         await ActivitySnapshotStore(bot).load(channel)

@@ -1013,6 +1013,8 @@ class ProfilCog(commands.Cog):
             await notify_private_workflow(ctx)
             return dm, True
         except discord.Forbidden:
+            if (getattr(ctx, "slash_values", {}) or {}).get("_evo_private_opened") is not None:
+                raise commands.CheckFailure("Les messages privés sont nécessaires pour ce parcours.")
             await ctx.reply("Je ne peux pas t'envoyer de DM. On continue ici (ton texte `%stats%` sera visible dans ce salon).")
             return ctx.channel, False
 

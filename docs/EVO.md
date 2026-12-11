@@ -142,15 +142,18 @@ d'édition du panneau Exo bloque le partage jusqu'à resynchronisation ou réouv
 | `inscrire_activite` / `desinscrire_activite` | Inscription personnelle, règles natives et sauvegarde console. |
 | `definir_mon_metier` / `supprimer_mon_metier` | Modification de ses métiers déclarés, avec sauvegarde vérifiée. |
 | `conversation_salon` | Au plus 15 messages récents du salon courant, après activation explicite. |
-| `aide_bot` | Commandes pertinentes déjà enregistrées ; aucune exécution automatique. |
+| `aide_bot` / `catalogue_commandes` | Commandes installées et autorisées, avec recherche et pagination. |
 | `consulter_site` | Deux pages publiques Moon-Bot ou officielles Dofus Rétro, extraits ciblés et cache de dix minutes. |
 | `rechercher_web` | Une recherche OpenAI par demande, opt-in ; filtre Rétro ou sujet général, citations vérifiées et frais dans le registre. |
 | `demander_precision` | Demande une précision sans deuxième génération inutile. |
 
-Les outils ne lancent pas des chaînes de commandes Discord. Ils utilisent les
-services métier existants, avec paramètres stricts et contrôles Python indépendants
-du texte généré. Evo n'a ni outil Staff, ni shell, ni SQL libre, ni lecture de fichiers
-au choix du modèle, ni URL arbitraire, ni outil de modération.
+Evo peut découvrir les outils par domaine et enchaîner des lectures selon les résultats.
+Les outils de lecture Discord distinguent les rôles et membres du serveur des profils
+Dofus déclarés. Une liste indique sa portée, sa pagination et les éventuelles limites du cache.
+Le bouton **Détails** présente au demandeur les outils sélectionnés et leurs résultats.
+Les actions sensibles passent par un aperçu, une confirmation personnelle et un nouveau
+contrôle des droits. Les confirmations de publication reprennent le texte, la destination
+et l’affiche choisis. Le reçu contient les liens que Discord a effectivement retournés.
 
 Les fiches de monstres transmettent le niveau de chaque grade et les plages de
 résistances calculées en Python. Les PV, PA ou PM absents de la source restent
@@ -194,7 +197,7 @@ Aucune génération OpenAI n'est lancée par ces tests. Les tests d'enregistreme
 Discord n'établissent pas de connexion Discord, mais nécessitent `discord.py`.
 La suite `tests_evo` est incluse dans la découverte pytest et dans la CI GitHub.
 
-Le modèle est strictement `gpt-5.6-luna`, avec `reasoning.effort=high` par défaut
+Le modèle est strictement `gpt-6.2-sol`, avec `reasoning.effort=xhigh` par défaut
 pour l'analyse, la rédaction et le spécialiste. L'alias est vérifié et aucun modèle
 de remplacement n'est choisi si son accès échoue. Ce temps de réflexion supplémentaire
 ne remplace pas les vérifications des outils et ne garantit pas une réponse sans erreur.
@@ -249,8 +252,8 @@ La clé `OPENAI_API_KEY` existante est réutilisée. Ne pas la recopier dans le 
 
 ```dotenv
 EVO_ENABLED=1
-EVO_MODEL=gpt-5.6-luna
-EVO_REASONING_EFFORT=high
+EVO_MODEL=gpt-6.2-sol
+EVO_REASONING_EFFORT=xhigh
 # Facultatif si le bot appartient à un seul serveur.
 EVO_GUILD_ID=
 # Vide : toutes les discussions accessibles du serveur, sauf #console et ses fils.
@@ -258,11 +261,12 @@ EVO_CHANNEL_IDS=
 
 EVO_MONTHLY_USD=2.00
 EVO_DAILY_USD=0.12
-EVO_REQUEST_USD=0.015
-EVO_MAX_INPUT_TOKENS=7500
-EVO_MAX_OUTPUT_TOKENS=400
-EVO_ANALYSIS_MAX_OUTPUT_TOKENS=3000
-EVO_WRITER_MAX_OUTPUT_TOKENS=3000
+EVO_REQUEST_USD=0.12
+EVO_IMAGE_REQUEST_USD=0.50
+EVO_MAX_INPUT_TOKENS=16000
+EVO_MAX_OUTPUT_TOKENS=900
+EVO_ANALYSIS_MAX_OUTPUT_TOKENS=4096
+EVO_WRITER_MAX_OUTPUT_TOKENS=4096
 EVO_SPECIALIST_MAX_OUTPUT_TOKENS=1800
 EVO_MAX_MODEL_CALLS=3
 EVO_MAX_DEEP_MODEL_CALLS=3
@@ -317,11 +321,12 @@ conversions monétaires et dépenses d'autres modules/projets sont hors compteur
 Les mois et jours du compteur sont en UTC, pas à minuit heure française.
 
 Le budget affiché est une enveloppe de sécurité, pas la facture du fournisseur.
-Tarifs de référence vérifiés le 15 septembre 2026 : Luna standard à 0,20 USD/M
-tokens d'entrée et 1,20 USD/M en sortie. Le code compte **toutes** les entrées au
-tarif conservateur d'écriture de cache de 0,25 USD/M, plus **15 % de marge** sur
-l'ensemble. Les tarifs doivent être revérifiés lors d'une mise à jour du modèle.
-Aucun gain de cache n'est nécessaire pour respecter le compteur.
+Le registre local réserve 2,50 USD par million de tokens d’entrée et 10 USD par
+million de tokens de sortie pour Sol, puis applique sa marge de 15 %. Le code
+calcule ces montants dans `utils/evo_budget.py`. Avec les valeurs de
+`.env.example`, la réservation d’une image neuve (0,50 USD) dépasse le budget
+journalier (0,12 USD). La génération est alors refusée. Une pièce jointe existante
+peut être réutilisée sans réservation de génération d’image.
 
 Avant chaque génération :
 1. Le compteur durable est consulté.
@@ -334,14 +339,14 @@ Avant chaque génération :
 5. L'usage retourné ajuste la réservation ; une anomalie supérieure au maximum
    prévu bloque le mois pour contrôle.
 
-Deux générations habituelles, limites par défaut de trois générations et cinq outils,
-configurables jusqu'à six et douze respectivement. La réponse vise par défaut 400 tokens visibles,
-et 250 pour la note du spécialiste. Avec `high`, la limite API inclut aussi les
-tokens de raisonnement : 3 000 pour l'analyse, 3 000 pour la rédaction et 1 800 pour
+Les limites par défaut sont de trois générations et cinq outils,
+configurables jusqu'à six et douze respectivement. La réponse vise par défaut 900 tokens visibles,
+et 250 pour la note du spécialiste. Avec `xhigh`, la limite API inclut aussi les
+tokens de raisonnement : 4 096 pour l'analyse, 4 096 pour la rédaction et 1 800 pour
 le spécialiste. Toute cette enveloppe est réservée avant génération ; le règlement
 compte la sortie totale réellement consommée, raisonnement compris. Une réponse
 interrompue par cette limite ne déclenche ni action partielle ni relance payante.
-Les autres limites sont 7 500 tokens d'entrée, 110 secondes de traitement, deux demandes
+Les autres limites sont 16 000 tokens d'entrée, 420 secondes de traitement, deux demandes
 simultanées globalement, une par membre et 12 secondes entre ses demandes.
 Un membre déjà servi peut laisser une autre question en attente, pendant 120 secondes
 au maximum, avec deux attentes au total. Chaque réponse reste dans le salon de la
@@ -355,11 +360,11 @@ durable couvrant son entrée maximale et sa sortie autorisée. Le spécialiste n
 appelé que si l'enveloppe commune restante le permet ; sinon le rédacteur répond
 en mode normal. Chaque rôle emploie le même registre, le même quota personnel et
 un identifiant de réservation distinct. `EVO_MAX_OUTPUT_TOKENS` règle le souhait
-de longueur visible, de 200 à 1 400 tokens, et non l'enveloppe de raisonnement.
+de longueur visible, de 200 à 2 000 tokens.
 `EVO_MAX_RESPONSE_CHARS` borne la réponse à 6 000 unités UTF-16 par défaut
 (1 800 à 7 000 configurables), découpée en messages de 1 900 unités maximum.
-Le nombre d'appels reste borné par les limites configurées. `EVO_REASONING_EFFORT` accepte `none`, `low`,
-`medium` ou `high` ; `none` reprend les petites enveloppes sans raisonnement.
+Le nombre d'appels reste borné par les limites configurées. `EVO_REASONING_EFFORT`
+accepte `low`, `medium`, `high`, `xhigh` ou `max`.
 
 Avant de proposer des lectures supplémentaires au modèle, le bot réserve le dernier
 rédacteur dans `#console`. Si le modèle répond directement, seule cette réservation
@@ -367,11 +372,6 @@ jamais soumise est libérée, montant et quota compris, après écriture vérifi
 Une réservation restaurée au redémarrage ou déjà soumise ne peut pas être libérée
 par ce mécanisme. Après chaque génération réglée, le solde de la demande reflète
 son coût confirmé, ce qui évite de conserver une marge déjà devenue inutile.
-
-Au tarif standard actuel, 1 000 tokens supplémentaires de raisonnement représentent
-0,0012 USD de coût fournisseur, soit 0,12 USD pour cent réponses consommant chacune
-ce supplément. Il s'agit d'un exemple, pas d'un surcoût fixe associé à `high`.
-Les plafonds mensuel, journalier et par demande restent inchangés.
 
 Un timeout, une annulation, une erreur HTTP ou l'absence de compteurs d'usage
 conserve le maximum réservé par prudence. C'est volontairement pessimiste,
@@ -485,9 +485,10 @@ irréversible. Les anciens modules du bot conservent leurs propres politiques.
 - Le modèle peut encore mal interpréter une question ou un résultat. Les tests
   automatiques vérifient l'orchestration et les garde-fous, pas la justesse de toutes
   ses futures recommandations. Comparer les premiers résultats à `/objet` et `/exo`.
-- Evo modifie uniquement les inscriptions et métiers du demandeur, sa simulation
-  FM partagée et crée les sorties qu'il demande explicitement, avec le rôle requis.
-  Les actions sur des tiers, sanctions et autres commandes restent hors des outils IA.
+- Les commandes de modération exigent les droits Staff, les permissions Discord et
+  une cible compatible avec la hiérarchie. Les formulaires et conversations privées
+  utilisent le parcours d’origine. Les commandes IA historiques ont leur propre politique
+  de dépenses et restent exclues du catalogue des commandes déléguées par Evo.
 
 ## 9. Recette de validation après déploiement
 
@@ -564,7 +565,6 @@ du bot doit utiliser son propre serveur de test pour ne pas concurrencer Render.
 
 ## Références techniques consultées
 
-- Modèle et function calling : https://developers.openai.com/api/docs/models/gpt-5.6-luna
 - Boucle d'outils : https://developers.openai.com/api/docs/guides/function-calling
 - Raisonnement et tokens de sortie : https://developers.openai.com/api/docs/guides/reasoning
 - Comptage exact de l'entrée : https://developers.openai.com/api/docs/guides/token-counting

@@ -24,6 +24,7 @@ from utils.activity_data import (
 from utils.activity_store import ActivitySnapshotStore
 from utils.activity_roles import ActivityRoleManager
 from utils.activity_media import announcement_image, close_artwork, IMAGE_FILENAME
+from utils.activity_artwork import check_artwork_access, load_artwork, store_artwork
 from utils.activity_views import (
     ActivityCardView, ActivityListView, ActivityManageView, ActivityModal,
     activity_embed, roster_file, safe,
@@ -435,9 +436,22 @@ class ActiviteCog(commands.Cog):
             record = copy.deepcopy(self.activities_data["events"][key])
             signature = self._card_signature(record)
             view = ActivityCardView(self, record)
-            artwork, warning = announcement_image(
-                channel, retained=getattr(message, "attachments", ()),
-            )
+            retained = getattr(message, "attachments", ())
+            warning = None
+            verify_artwork = False
+            if record.get("affiche"):
+                artwork = next((item for item in retained if item.filename == IMAGE_FILENAME), None)
+                if artwork is None:
+                    verify_artwork = True
+                    check_artwork_access(guild, channel, record)
+                    artwork = await load_artwork(self._resolve_console_channel(guild), record["affiche"])
+                    try:
+                        check_artwork_access(guild, channel, record)
+                    except ActivityError:
+                        close_artwork(artwork)
+                        raise
+            else:
+                artwork, warning = announcement_image(channel, retained=retained)
             embed = activity_embed(
                 record, now=self.now(), image_url=f"attachment://{IMAGE_FILENAME}" if artwork else None,
             )
@@ -451,20 +465,28 @@ class ActiviteCog(commands.Cog):
                         embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none(), **kwargs,
                     )
                 else:
-                    await message.edit(
+                    updated = await message.edit(
                         content=None, embed=embed, view=view, attachments=[artwork] if artwork else [],
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
+                    if verify_artwork:
+                        message = updated
             finally:
                 close_artwork(artwork)
             try:
+                complete = not verify_artwork or any(
+                    item.filename == IMAGE_FILENAME and item.size == record["affiche"]["size"]
+                    for item in getattr(message, "attachments", ())
+                )
                 await self._update_event_fields(
-                    guild, key, channel_id=channel.id, message_id=message.id, publication_pending=False,
+                    guild, key, channel_id=channel.id, message_id=message.id, publication_pending=not complete,
                 )
             except Exception:
                 self._dirty_cards.add(key)
                 logger.warning("Activity card sent but link not committed; recovery will scan event_id=%s", key)
                 raise
+            if not complete:
+                raise ActivityError("Discord n’a pas confirmé l’affiche attendue sur la fiche de la sortie.")
             self._register_view(self.activities_data["events"][key])
             if self._card_signature(self.activities_data["events"][key]) == signature:
                 self._dirty_cards.discard(key)
@@ -635,6 +657,11 @@ class ActiviteCog(commands.Cog):
                 raise ActivityError("Le salon d'organisation est introuvable. Demande au Staff de le configurer.")
             if before_mutation is not None:
                 await before_mutation()
+            if values.get("_media_asset") is not None:
+                draft["channel_id"] = channel.id
+                draft["affiche"] = await store_artwork(self._resolve_console_channel(ctx.guild), values["_media_asset"], creation_key)
+                if before_mutation is not None:
+                    await before_mutation()
             self._guard(ctx)
             self._require_validated(ctx)
             candidate = copy.deepcopy(self.activities_data)
@@ -686,6 +713,8 @@ class ActiviteCog(commands.Cog):
             synced = await self.sync_card(key, ctx.guild)
         record = self.activities_data["events"][key]
         link = self._card_link(record)
+        ctx.activity_publication_link = link if synced else None
+        ctx.activity_record_id = key
         content = (
             f"✅ Sortie **{safe(record['titre'], 120)}** enregistrée (#{key}). **Tu es inscrit.**\n"
             + (f"Annonce dans #organisation : {link}" if synced and link else

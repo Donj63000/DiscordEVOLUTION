@@ -410,13 +410,23 @@ class Budget:
 
     async def release_unsubmitted(self, identifier: str) -> int:
         """Je libère seulement une réservation locale dont aucun appel HTTP n'a commencé."""
+        return await self._release_unused(identifier, required=True)
+
+    async def release_if_unsubmitted(self, identifier: str) -> int:
+        return await self._release_unused(identifier, required=False)
+
+    async def _release_unused(self, identifier, *, required):
         async with self._lock:
+            if not required and identifier not in self._unsubmitted:
+                return 0
             await self._ensure_ready()
             state = self._state
             record = state["reservations"].get(identifier)
             if (record is None or record["charged"] is not None
                     or identifier not in self._unsubmitted):
                 log.debug("evo budget unused release refused identifier=%s", identifier)
+                if not required:
+                    return 0
                 raise EvoError("L'absence d'appel payant n'est pas prouvée : réservation conservée.")
             candidate = copy.deepcopy(state)
             del candidate["reservations"][identifier]

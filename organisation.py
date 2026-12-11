@@ -262,6 +262,7 @@ class OrganisationDraft:
     cta: str = ''
     summary: str = ''
     date_ts: Optional[int] = None
+    use_legacy_ai: bool = True
 
     def to_context_dict(self) -> Dict[str, Any]:
         return {'activity': self.activity, 'date_time': self.date_time, 'location': self.location, 'seats': self.seats, 'details': self.details}
@@ -916,7 +917,7 @@ class OrganisationCog(commands.Cog):
         if isinstance(draft, OrganisationDraft):
             dt = parse_fr_datetime(draft.date_time) if draft.date_time else None
             draft.date_ts = int(dt.timestamp()) if dt else None
-            if not AI_ENABLED or not ai_service_enabled("openai") or not self._client:
+            if not draft.use_legacy_ai or not AI_ENABLED or not ai_service_enabled("openai") or not self._client:
                 self._fill_template(draft)
                 return None
             system = self._announcement_system_prompt()
@@ -1012,10 +1013,11 @@ class OrganisationCog(commands.Cog):
 
     class _OrganisationModal(discord.ui.Modal, title='📅 Organiser une sortie (Dofus Retro)'):
 
-        def __init__(self, parent: 'OrganisationCog', pref_channel: Optional[discord.TextChannel], defaults: Optional[Dict[str, str]]=None):
+        def __init__(self, parent: 'OrganisationCog', pref_channel: Optional[discord.TextChannel], defaults: Optional[Dict[str, str]]=None, *, use_legacy_ai=True):
             super().__init__(timeout=MODAL_TIMEOUT)
             self.parent = parent
             self.pref_channel = pref_channel
+            self.use_legacy_ai = use_legacy_ai
             defaults = defaults or {}
             self.activity = discord.ui.TextInput(label='Activité (donjon, captures, drop…)', style=discord.TextStyle.short, required=True, max_length=80, default=defaults.get('activity') or '', placeholder='Ex: Donjon Dragon Cochon / Captures Blop / Drop Gelée')
             self.date_time = discord.ui.TextInput(label='Date & heure', style=discord.TextStyle.short, required=True, max_length=64, default=defaults.get('date_time') or '', placeholder='Ex: samedi 21h, demain 20:30, 27/09 19h')
@@ -1038,6 +1040,7 @@ class OrganisationCog(commands.Cog):
             seats = _coerce_int(str(self.seats.value))
             details = str(self.details.value).strip()
             draft = OrganisationDraft(id=str(uuid.uuid4())[:8], author_id=interaction.user.id, guild_id=interaction.guild_id, activity=activity, date_time=date_time, location=location, seats=seats, details=details, mentions_raw=DEFAULT_MENTIONS, channel_override=self.pref_channel.name if self.pref_channel else '')
+            draft.use_legacy_ai = self.use_legacy_ai
             await interaction.response.defer(ephemeral=True, thinking=True)
             await self.parent._generate_announcement(draft)
             self.parent._drafts[interaction.user.id] = draft
@@ -1084,7 +1087,7 @@ class OrganisationCog(commands.Cog):
             org_channel = None
             if interaction.guild:
                 org_channel = self.parent._find_organisation_channel(interaction.guild, override=draft.channel_override)
-            await interaction.response.send_modal(self.parent._OrganisationModal(self.parent, pref_channel=org_channel, defaults=defaults))
+            await interaction.response.send_modal(self.parent._OrganisationModal(self.parent, pref_channel=org_channel, defaults=defaults, use_legacy_ai=draft.use_legacy_ai))
 
         @discord.ui.button(label='⚙️ Options', style=discord.ButtonStyle.secondary)
         async def options(self, interaction: discord.Interaction, _):
@@ -1403,7 +1406,10 @@ class OrganisationCog(commands.Cog):
             await interaction.response.send_message('❌ Staff uniquement.', ephemeral=True)
             return
         org_channel = self._find_organisation_channel(interaction.guild)
-        await interaction.response.send_modal(self._OrganisationModal(self, pref_channel=org_channel))
+        modal = self._OrganisationModal(self, pref_channel=org_channel)
+        if getattr(interaction, "extras", {}).get("evo_confirmed_workflow") is True:
+            modal.use_legacy_ai = False
+        await interaction.response.send_modal(modal)
 
 async def setup(bot: commands.Bot) -> None:
     try:

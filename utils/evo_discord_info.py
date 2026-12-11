@@ -4,14 +4,16 @@ import asyncio
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
-import re
+import hashlib
 import time
 
+import aiohttp
 import discord
 
 from utils.dofus_wiki import search_key
 from utils.evo_config import EvoError, resolve_console_channel
-from utils.evo_safety import clean
+from utils.evo_entity_resolver import entity_names, identifier as _identifier, resolve_entities
+from utils.evo_safety import clean, json_text
 
 READ_TIMEOUT = 10
 CALL_TIMEOUT = 4
@@ -19,7 +21,7 @@ MEMBER_SCAN_LIMIT = 5000
 MEMBER_PAGE_SIZE = 25
 ROLE_PAGE_SIZE = 25
 CHANNEL_PAGE_SIZE = 20
-_API_ERRORS = (discord.HTTPException, discord.ClientException, TimeoutError, OSError)
+_API_ERRORS = (discord.HTTPException, discord.ClientException, aiohttp.ClientError, TimeoutError, OSError)
 
 
 @dataclass
@@ -55,29 +57,8 @@ def _text(value):
     return value.strip()
 
 
-def _identifier(value, kind):
-    pattern = {"membre": r"<@!?(\d+)>|([0-9]+)", "rôle": r"<@&(\d+)>|([0-9]+)",
-               "salon": r"<#(\d+)>|([0-9]+)"}[kind]
-    match = re.fullmatch(pattern, value)
-    if match:
-        digits = match[1] or match[2]
-        if len(digits) > 20 or not digits.isascii() or not 0 < int(digits) < 2 ** 64:
-            raise EvoError("Identifiant Discord invalide.")
-        return int(digits)
-    if value.startswith(("<@", "<#")):
-        raise EvoError(f"La mention ne désigne pas un {kind} valide.")
-    return None
-
-
 def _identity(item):
     return {"id": str(item.id), "nom": clean(getattr(item, "name", ""), 100)}
-
-
-def _names(member):
-    return {str(value).casefold() for value in (
-        getattr(member, "name", ""), getattr(member, "display_name", ""),
-        getattr(member, "nick", ""), getattr(member, "global_name", ""),
-    ) if value}
 
 
 def _member_row(member):
@@ -116,9 +97,14 @@ def _matches(item, query, kind):
     identifier = _identifier(query, kind)
     if identifier is not None:
         return item.id == identifier
-    if kind == "membre":
-        return any(search_key(query) in search_key(name) for name in _names(item))
-    return search_key(query.lstrip("@#")) in search_key(item.name)
+    key = search_key(query.lstrip("@#"))
+    return bool(key and any(key in search_key(name) for name in entity_names(item, kind)))
+
+
+def _filter(items, query, kind):
+    items = list(items)
+    matches = [item for item in items if _matches(item, query, kind)]
+    return matches or list(resolve_entities(items, query, kind).candidates)
 
 
 def _pagination(rows, page, size, complete):
@@ -137,6 +123,20 @@ def _cached_channel(ctx, identifier):
     return channel or (ctx.channel if ctx.channel.id == identifier else None)
 
 
+def _protected(channel, console):
+    protected = {console.id, getattr(console, "category_id", None)} if console else set()
+    protected.discard(None)
+    return bool({channel.id, getattr(channel, "parent_id", None)} & protected)
+
+
+def _publicly_visible(channel):
+    parent = channel.parent if isinstance(channel, discord.Thread) else channel
+    flag = discord.Permissions(view_channel=True).value
+    return (parent is not None and channel.permissions_for(channel.guild.default_role).view_channel
+            and not any(getattr(rule, "deny", 0) & flag for rule in getattr(parent, "_overwrites", ()))
+            and not any(rule.view_channel is False for rule in getattr(parent, "overwrites", {}).values()))
+
+
 def _channel_guard(ctx, identifier):
     channel = _cached_channel(ctx, identifier)
     actor = ctx.guild.get_member(ctx.member.id)
@@ -146,7 +146,7 @@ def _channel_guard(ctx, identifier):
     if getattr(getattr(channel, "guild", None), "id", None) != ctx.guild.id:
         return None
     console = resolve_console_channel(ctx.guild)
-    if console and channel.id in {console.id, getattr(console, "category_id", None)}:
+    if _protected(channel, console):
         return None
     parent = channel.parent if isinstance(channel, discord.Thread) else channel
     if parent is None:
@@ -157,8 +157,7 @@ def _channel_guard(ctx, identifier):
         if not ctx.ephemeral and identifier != ctx.channel.id:
             if isinstance(channel, discord.Thread) and channel.is_private():
                 return None
-            if (not channel.permissions_for(ctx.guild.default_role).view_channel
-                    or any(overwrite.view_channel is False for overwrite in parent.overwrites.values())):
+            if not _publicly_visible(channel):
                 return None
     except (discord.ClientException, AttributeError):
         return None
@@ -189,6 +188,11 @@ def _register_channels(ctx, channels):
 
 
 def native_reads_valid(ctx):
+    if getattr(ctx, "_activity_sources", None):
+        from utils.evo_guild_content import activities_valid
+
+        if not activities_valid(ctx):
+            return False
     for identifier, original in getattr(ctx, "_native_read_channels", {}).items():
         if original is None or _channel_guard(ctx, identifier) != original:
             return False
@@ -293,16 +297,16 @@ class _Reader:
                 raise EvoError("L'identité Discord du bot n'est pas disponible.")
             return await self.member(bot.id), None
         members = await self.members()
-        exact = [member for member in members.value if query.casefold() in _names(member)]
-        candidates = exact or [member for member in members.value if _matches(member, query, "membre")]
-        if len(exact) != 1 or not members.complete or not members.fresh:
+        match = resolve_entities(members.value, query, "membre")
+        if match.selected is None or not members.complete or not members.fresh:
             return None, {
-                **_metadata(members), "a_preciser": [_member_row(member) for member in candidates[:20]],
-                "candidats_tronques": len(candidates) > 20,
-                "message": "Précise une mention ou un identifiant Discord ; aucun membre n'a été choisi à partir d'un nom ambigu ou d'une liste partielle.",
+                **_metadata(members), "a_preciser": [_member_row(member) for member in match.candidates[:20]],
+                "statut": match.status if members.complete and members.fresh else "partiel",
+                "candidats_tronques": len(match.candidates) > 20,
+                "message": "Membre Discord non identifié avec certitude. Précise une mention ou un identifiant.",
             }
-        result = await self.member(exact[0].id)
-        if query.casefold() not in _names(result.value):
+        result = await self.member(match.selected.id)
+        if entity_names(result.value, "membre") != entity_names(match.selected, "membre"):
             raise EvoError("Le nom de ce membre a changé ; utilise sa mention ou son identifiant Discord.")
         return result, None
 
@@ -332,14 +336,20 @@ class _Reader:
                 pass
         return _Data(self.ctx.guild, False, False, "Informations générales du serveur issues du cache.")
 
-    async def accessible_channels(self, target_id=None):
+    async def accessible_channels(self, target_id=None, *, server_state=None):
         bot_member = getattr(self.ctx.guild, "me", None)
         if bot_member is None:
             raise EvoError("Les permissions du bot ne sont pas disponibles.")
-        channels, roles, actor, bot, guild = await _read_together(
-            self.channels(), self.roles(), self.member(self.ctx.member.id), self.member(bot_member.id),
-            self.guild(),
-        )
+        if server_state is None:
+            channels, roles, actor, bot, guild = await _read_together(
+                self.channels(), self.roles(), self.member(self.ctx.member.id), self.member(bot_member.id),
+                self.guild(),
+            )
+        else:
+            guild, roles = server_state
+            channels, actor, bot = await _read_together(
+                self.channels(), self.member(self.ctx.member.id), self.member(bot_member.id),
+            )
         metadata = _metadata(channels, roles, actor, bot, guild)
         if not metadata["verification_complete"]:
             metadata["limites"].append("Les salons ne sont pas affichés car leurs accès actuels n'ont pas pu être vérifiés.")
@@ -374,7 +384,7 @@ class _Reader:
         console = resolve_console_channel(snapshot)
         visible = []
         for channel in prepared:
-            if console and channel.id in {console.id, getattr(console, "category_id", None)}:
+            if _protected(channel, console):
                 continue
             if isinstance(channel, discord.Thread) and channel.parent is None:
                 metadata["verification_complete"] = False
@@ -398,9 +408,7 @@ class _Reader:
                     if not allowed:
                         continue
             if not self.ctx.ephemeral and channel.id != self.ctx.channel.id:
-                parent = channel.parent if isinstance(channel, discord.Thread) else channel
-                if (not channel.permissions_for(snapshot.default_role).view_channel
-                        or any(overwrite.view_channel is False for overwrite in parent.overwrites.values())):
+                if not _publicly_visible(channel):
                     continue
             visible.append(channel)
         return visible, metadata, fresh_actor, fresh_bot
@@ -423,7 +431,7 @@ async def member_info(ctx, nom="moi", recherche="", page=1):
         metadata["limites"].append("Certains rôles attribués ne figurent pas dans les définitions obtenues ; leur nom n'est pas inventé.")
     selected = [role_map[identifier] for identifier in identifiers if identifier in role_map]
     selected.sort(key=lambda role: (-getattr(role, "position", 0), role.id))
-    matching = [role for role in selected if _matches(role, query, "rôle")]
+    matching = _filter(selected, query, "rôle")
     rows = [_role_row(role) for role in matching]
     if not query:
         rows.extend({"id": str(identifier), "nom": None, "etat": "role_non_resolu"} for identifier in sorted(missing))
@@ -444,8 +452,8 @@ async def roles_info(ctx, recherche="", page=1):
     page, query = _page(page), _text(recherche)
     await ctx.ensure_access()
     data = await _Reader(ctx).roles()
-    rows = [_role_row(role) for role in sorted(data.value, key=lambda role: (-getattr(role, "position", 0), role.id))
-            if _matches(role, query, "rôle")]
+    rows = [_role_row(role) for role in sorted(_filter(data.value, query, "rôle"),
+                                               key=lambda role: (-getattr(role, "position", 0), role.id))]
     metadata = _metadata(data)
     selected, pagination = _pagination(rows, page, ROLE_PAGE_SIZE, metadata["verification_complete"])
     return {"roles": selected, "recherche": query, **pagination, **metadata}
@@ -462,35 +470,54 @@ async def members_info(ctx, recherche="", page=1):
     else:
         data = await reader.members()
     metadata = _metadata(data)
-    rows = [_member_row(member) for member in sorted(data.value, key=lambda member: member.id)
-            if _matches(member, query, "membre")]
+    rows = [_member_row(member) for member in sorted(_filter(data.value, query, "membre"),
+                                                      key=lambda member: member.id)]
     selected, pagination = _pagination(rows, page, MEMBER_PAGE_SIZE, metadata["verification_complete"])
     return {"membres": selected, "recherche": query, "nombre_membres_examines": len(data.value),
             **pagination, **metadata}
 
 
-async def role_members(ctx, role, recherche="", page=1):
+async def role_members(ctx, role, recherche="", page=1, *, _expected=None):
     page, query, target = _page(page), _text(recherche), _text(role)
     await ctx.ensure_access()
     reader = _Reader(ctx)
     roles = await reader.roles()
-    identifier = _identifier(target, "rôle")
-    matches = [item for item in roles.value if item.id == identifier] if identifier is not None else [
-        item for item in roles.value if item.name.casefold().lstrip("@") == target.casefold().lstrip("@")
-    ]
-    if len(matches) != 1 or (identifier is None and not roles.fresh):
-        return {**_metadata(roles), "a_preciser": [_identity(item) for item in matches[:20]],
-                "message": "Précise la mention ou l'identifiant d'un rôle Discord unique et vérifié."}
-    chosen = matches[0]
+    match = resolve_entities(roles.value, target, "rôle")
+    if match.selected is None or (match.method != "id" and not roles.fresh):
+        status = match.status if roles.fresh else "partiel"
+        message = {"introuvable": "Aucun rôle Discord correspondant dans la liste vérifiée.",
+                   "ambigu": "Plusieurs rôles correspondent. Précise une mention ou un identifiant.",
+                   "partiel": "Les rôles actuels n'ont pas pu être vérifiés. Précise une mention ou réessaie."}
+        return {**_metadata(roles), "statut": status,
+                "a_preciser": [_identity(item) for item in match.candidates[:20]], "message": message[status]}
+    chosen = match.selected
     members = await reader.members()
-    selected_members = [member for member in members.value
-                        if (chosen.id == ctx.guild.id or chosen.id in _role_ids(member))
-                        and _matches(member, query, "membre")]
+    selected_members = _filter((member for member in members.value
+                                if chosen.id == ctx.guild.id or chosen.id in _role_ids(member)), query, "membre")
     metadata = _metadata(roles, members)
     rows = [_member_row(member) for member in sorted(selected_members, key=lambda member: member.id)]
+    if _expected is not None or callable(getattr(ctx, "validate_sources", None)):
+        digest = hashlib.sha256(json_text([_identity(chosen), metadata["verification_complete"],
+                                           metadata["cache_utilise"]]).encode())
+        for row in rows:
+            digest.update(json_text(row).encode())
+        if _expected is not None:
+            if digest.digest() != _expected:
+                raise EvoError("La liste des membres du rôle a changé. Demande un nouvel aperçu avant publication.")
+        else:
+            if not hasattr(ctx, "_publication_role_sources"):
+                ctx._publication_role_sources = {}
+            ctx._publication_role_sources[(str(chosen.id), query)] = digest.digest()
     selected, pagination = _pagination(rows, page, MEMBER_PAGE_SIZE, metadata["verification_complete"])
     return {"role": _identity(chosen), "membres": selected, "recherche": query,
             "nombre_membres_examines": len(members.value), **pagination, **metadata}
+
+
+async def revalidate_role_sources(ctx):
+    for (role, query), expected in getattr(ctx, "_publication_role_sources", {}).items():
+        result = await role_members(ctx, role, query, _expected=expected)
+        if "role" not in result:
+            raise EvoError("Le rôle source ne peut plus être vérifié. Demande un nouvel aperçu avant publication.")
 
 
 def _channel_row(channel, visible_ids):
@@ -508,8 +535,8 @@ async def channels_info(ctx, recherche="", page=1):
     visible, metadata, _, _ = await _Reader(ctx).accessible_channels()
     visible_ids = {channel.id for channel in visible}
     rows = [_channel_row(channel, visible_ids)
-            for channel in sorted(visible, key=lambda channel: (getattr(channel, "position", 0), channel.id))
-            if _matches(channel, query, "salon")]
+            for channel in sorted(_filter(visible, query, "salon"),
+                                  key=lambda channel: (getattr(channel, "position", 0), channel.id))]
     selected, pagination = _pagination(rows, page, CHANNEL_PAGE_SIZE, metadata["verification_complete"])
     selected_ids = {row["id"] for row in selected}
     _register_channels(ctx, [channel for channel in visible if str(channel.id) in selected_ids])
@@ -517,24 +544,31 @@ async def channels_info(ctx, recherche="", page=1):
             "portee": "Salons accessibles à l'audience de cette réponse, hors fils de discussion et stockage du bot."}
 
 
-async def channel_info(ctx, salon="ici"):
+async def _resolve_channel(ctx, reader, salon):
     query = _text(salon)
-    await ctx.ensure_access()
-    reader = _Reader(ctx)
     identifier = _identifier(query, "salon")
     if not query or search_key(query) in {"ici", "ce salon", "salon actuel"}:
         identifier = ctx.channel.id
     visible, metadata, actor, _ = await reader.accessible_channels(identifier)
-    matches = [channel for channel in visible if channel.id == identifier] if identifier is not None else [
-        channel for channel in visible if channel.name.casefold() == query.casefold().lstrip("#")
-    ]
-    if len(matches) != 1:
-        return {**metadata, "a_preciser": [_identity(channel) for channel in matches[:20]],
+    match = resolve_entities(visible, str(identifier) if identifier else query, "salon")
+    if match.selected is None:
+        candidates = match.candidates[:20]
+        _register_channels(ctx, candidates)
+        return None, None, set(), {**metadata, "a_preciser": [_identity(c) for c in candidates],
+                "statut": match.status if metadata["verification_complete"] else "partiel",
                 "message": "Salon inaccessible ou non identifié de façon unique. Précise sa mention ou son identifiant."}
-    channel = matches[0]
+    channel = match.selected
     _register_channels(ctx, [channel])
+    return channel, actor, {item.id for item in visible}, metadata
+
+
+async def channel_info(ctx, salon="ici"):
+    await ctx.ensure_access()
+    channel, actor, visible_ids, metadata = await _resolve_channel(ctx, _Reader(ctx), salon)
+    if channel is None:
+        return metadata
     permissions = channel.permissions_for(actor)
-    fields = {**_channel_row(channel, {item.id for item in visible}),
+    fields = {**_channel_row(channel, visible_ids),
               "sujet": clean(getattr(channel, "topic", ""), 700),
               "date_creation": _date(getattr(channel, "created_at", None)),
               "permissions_pour": _member_row(actor),
@@ -550,10 +584,60 @@ async def channel_info(ctx, salon="ici"):
     return fields
 
 
-async def guild_info(ctx):
+async def channel_writers(ctx, salon="ici", page=1):
+    page = _page(page)
     await ctx.ensure_access()
     reader = _Reader(ctx)
-    data, roles = await _read_together(reader.guild(), reader.roles())
+    channel, _, visible_ids, metadata = await _resolve_channel(ctx, reader, salon)
+    if channel is None:
+        return metadata
+    thread = isinstance(channel, discord.Thread)
+    directory = isinstance(channel, discord.CategoryChannel)
+    blocked = thread and (channel.archived or channel.locked)
+    action = "creer_une_publication" if isinstance(channel, discord.ForumChannel) else "envoyer_un_message"
+    if directory or blocked:
+        metadata["limites"].append("Une catégorie ne reçoit pas de messages." if directory else
+                                   "Fil archivé ou verrouillé : l'écriture sans réouverture n'est pas vérifiée.")
+        return {"salon": _channel_row(channel, visible_ids), "permission": action, "membres": [],
+                **_pagination([], page, MEMBER_PAGE_SIZE, directory)[1],
+                **metadata, "verification_complete": directory and metadata["verification_complete"]}
+    participants = None
+    if thread and channel.is_private():
+        try:
+            participants = {row.id for row in await reader.call(channel.fetch_members)}
+        except _API_ERRORS:
+            metadata["verification_complete"] = False
+            metadata["limites"].append("Impossible de vérifier la liste des participants du fil privé.")
+            participants = set()
+    members = await reader.members()
+    listing = _metadata(members)
+    listing["limites"] = list(dict.fromkeys([*metadata["limites"], *listing["limites"]]))
+    complete = metadata["verification_complete"] and listing["verification_complete"]
+    snapshot = channel.guild
+    known_roles = {role.id for role in snapshot.roles}
+    rows = []
+    for member in sorted(members.value if members.fresh else (), key=lambda member: member.id):
+        if not _role_ids(member) <= known_roles:
+            complete = False
+            if "Rôles manquants pour certains membres." not in listing["limites"]:
+                listing["limites"].append("Rôles manquants pour certains membres.")
+            continue
+        fresh = copy(member)
+        fresh.guild = snapshot
+        perms = channel.permissions_for(fresh)
+        if (not perms.view_channel or not getattr(perms, "send_messages_in_threads" if thread else "send_messages")
+                or getattr(fresh, "is_timed_out", lambda: False)()
+                or participants is not None and fresh.id not in participants and not perms.manage_threads
+                or isinstance(channel, (discord.VoiceChannel, discord.StageChannel)) and not perms.connect):
+            continue
+        rows.append(_member_row(fresh))
+    selected, pagination = _pagination(rows, page, MEMBER_PAGE_SIZE, complete)
+    return {"salon": _channel_row(channel, visible_ids), "permission": action, "membres": selected,
+            "nombre_membres_examines": len(members.value), **pagination, **listing,
+            "verification_complete": complete}
+
+
+def _guild_summary(ctx, data, roles):
     guild = data.value
     approximate = getattr(guild, "approximate_member_count", None)
     count = approximate if type(approximate) is int else getattr(ctx.guild, "member_count", None)
@@ -573,3 +657,30 @@ async def guild_info(ctx):
         **_metadata(data, roles),
         "note": "Le comptage inclut les bots. Les identités et rôles proviennent de Discord ; les profils de jeu déclarés sont une source distincte.",
     }
+
+
+async def guild_info(ctx):
+    await ctx.ensure_access()
+    reader = _Reader(ctx)
+    return _guild_summary(ctx, *await _read_together(reader.guild(), reader.roles()))
+
+
+async def guild_overview(ctx):
+    await ctx.ensure_access()
+    reader = _Reader(ctx)
+    state = await _read_together(reader.guild(), reader.roles())
+    result = _guild_summary(ctx, *state)
+    visible, metadata, _, _ = await reader.accessible_channels(server_state=state)
+    public = [channel for channel in visible if isinstance(channel, discord.TextChannel)
+              and _publicly_visible(channel) and ctx.readable_here(_cached_channel(ctx, channel.id))]
+    selected, pagination = _pagination(public, 1, 12, metadata["verification_complete"])
+    _register_channels(ctx, selected)
+    result["salons_publics"] = [{"nom": clean(c.name, 100), "reference": f"<#{c.id}>"} for c in selected]
+    result["couverture_salons"] = {**pagination, **metadata}
+    members = getattr(ctx.guild, "members", ())
+    count = getattr(ctx.guild, "member_count", None)
+    if getattr(ctx.guild, "chunked", False) and len(members) == count:
+        result["nombre_bots"] = sum(bool(member.bot) for member in members)
+        result["nombre_humains"] = len(members) - result["nombre_bots"]
+        result["source_comptage_humains_bots"] = "liste_gateway_en_cache"
+    return result

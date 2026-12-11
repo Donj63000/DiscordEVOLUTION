@@ -13,6 +13,8 @@ import discord
 from utils.channel_resolver import _normalize
 from utils.evo_config import EvoError, resolve_console_channel
 from utils.evo_messages import split_messages, utf16_length
+from utils.evo_entity_resolver import resolve_entities
+from utils.evo_media import validate_asset
 from utils.evo_safety import ToolContext, clean, json_text, validate
 
 
@@ -25,7 +27,7 @@ PUBLICATION_TOOL = {
     "parameters": {
         "type": "object", "properties": {
             "salon": {"type": "string", "maxLength": 120},
-            "texte": {"type": "string", "minLength": 1, "maxLength": 6000},
+            "texte": {"type": "string", "minLength": 0, "maxLength": 6000},
         }, "required": ["salon", "texte"], "additionalProperties": False,
     },
 }
@@ -47,10 +49,12 @@ def _id(raw):
     return result
 
 
-def _text(value):
+def _text(value, *, image_only=False):
     if not isinstance(value, str):
         raise EvoError("Le texte à publier doit être une chaîne de caractères.")
     result = value.strip()
+    if image_only and value == "":
+        return "", [None]
     if (not result or len(result) > 6000 or clean(result, 6000) != result
             or any(unicodedata.category(char) in {"Cf", "Cs", "Cc", "Zl", "Zp"}
                    for char in result if char not in "\n\t") or utf16_length(result) > 6000):
@@ -194,6 +198,9 @@ async def _fresh(ctx, identifier):
             send_flag = "send_messages_in_threads" if isinstance(channel, discord.Thread) else "send_messages"
             if any(not perms.view_channel or not getattr(perms, send_flag) for perms in rights):
                 raise EvoError("Le demandeur et le bot doivent pouvoir voir ce salon et y envoyer des messages.")
+            if getattr(ctx, "media_intent", None) or getattr(ctx, "media_asset", None):
+                if any(not perm.attach_files for perm in rights):
+                    raise EvoError("Le demandeur et le bot doivent pouvoir joindre des fichiers dans le salon cible.")
             if member.is_timed_out() or me.is_timed_out():
                 raise EvoError("Un isolement Discord empêche cette publication.")
     except _IO_ERRORS:
@@ -222,14 +229,18 @@ async def _destination_id(ctx, raw):
         except _IO_ERRORS:
             raise EvoError("La liste des salons n'a pas pu être vérifiée. Utilise une mention exacte.") from None
         channels.extend(getattr(ctx.guild, "threads", ()))
+        candidates = [channel for channel in channels
+                      if isinstance(channel, (discord.TextChannel, discord.Thread)) and channel.guild.id == ctx.guild.id
+                      and all(channel.permissions_for(who).view_channel for who in (ctx.member, ctx.guild.me))]
         normalized = _normalize(raw.removeprefix("#"))
-        names = {"annonce", "annonces"} if normalized in {"annonce", "annonces"} else {normalized}
-        matches = {channel.id for channel in channels
-                   if isinstance(channel, (discord.TextChannel, discord.Thread))
-                   and channel.guild.id == ctx.guild.id and _normalize(channel.name) in names}
-        if len(matches) != 1:
+        if normalized in {"annonce", "annonces"}:
+            family = [channel for channel in candidates if _normalize(channel.name) in {"annonce", "annonces"}]
+            if len(family) > 1:
+                raise EvoError("Le salon de publication est ambigu. Donne sa mention exacte.")
+        match = resolve_entities(candidates, raw.removeprefix("#"), "salon")
+        if match.selected is None:
             raise EvoError("Le salon de publication est introuvable ou ambigu. Donne sa mention exacte.")
-        identifier = matches.pop()
+        identifier = match.selected.id
     return identifier
 
 
@@ -244,6 +255,9 @@ def _canonical(ctx, channel, fingerprint, body, file_preview):
         "target": str(channel.id), "texte": body, "trigger": str(ctx.trigger_id),
         "request": hashlib.sha256(ctx.request_text.encode()).hexdigest(), "apercu_fichier": file_preview,
     }
+    asset = getattr(ctx, "media_asset", None)
+    if asset:
+        result["affiche"] = asset.digest
     result["signature"] = hashlib.sha256(json_text([result, fingerprint]).encode()).hexdigest()
     return result
 
@@ -259,13 +273,20 @@ async def prepare_publication(ctx, args):
     identifier = await _destination_id(ctx, args["salon"])
     if str(identifier) != bound:
         raise EvoError("La publication doit utiliser exactement le salon demandé. Aucun envoi lancé.")
-    body, parts = _text(args["texte"])
+    body, parts = _text(args["texte"], image_only=getattr(ctx, "image_only", False))
     channel, fingerprint = await _fresh(ctx, identifier)
+    prepare = getattr(ctx, "prepare_media", None)
+    if prepare:
+        await prepare(body)
+    await validate_asset(ctx, identifier)
     label = f"Publication dans <#{channel.id}> · {clean(channel.name, 80)} · {len(parts)} message{'s' if len(parts) > 1 else ''}"
-    inline = f"{label}\n\n{body}"
+    inline = f"{label}\n\n{body}" if body else label
     file_preview = utf16_length(inline) > 1420
+    asset = getattr(ctx, "media_asset", None)
     preview = (f"{label}\nTexte intégral dans le fichier joint. Les notifications de mentions sont désactivées."
                if file_preview else inline)
+    if asset:
+        preview += "\nAffiche jointe à publier : " + asset.image.filename
     return preview, _canonical(ctx, channel, fingerprint, body, file_preview)
 
 
@@ -291,16 +312,28 @@ async def _execute(ctx, plan, body, parts, progress):
     sending = False
     try:
         async with asyncio.timeout(60):
+            revalidate = getattr(ctx, "revalidate_publication_source", None)
+            if revalidate is not None:
+                await revalidate()
             for index, part in enumerate(parts):
                 channel, fingerprint = await _fresh(ctx, int(plan["target"]))
                 current = _canonical(ctx, channel, fingerprint, body, plan["apercu_fichier"])
                 if current != plan:
                     raise EvoError("La destination, la demande ou les droits ont changé. Demande un nouvel aperçu.")
+                await validate_asset(ctx, channel.id)
                 sending = True
                 progress["sending"] = True
                 nonce = hashlib.sha256(f"{plan['signature']}:{index}".encode()).hexdigest()[:24]
-                async with asyncio.timeout(15):
-                    sent = await channel.send(part, allowed_mentions=_NO_MENTIONS, suppress_embeds=True, nonce=nonce)
+                asset = getattr(ctx, "media_asset", None)
+                attachment = asset.file() if index == 0 and asset else None
+                try:
+                    async with asyncio.timeout(15):
+                        options = {"file": attachment} if attachment else {}
+                        sent = await channel.send(part, allowed_mentions=_NO_MENTIONS, suppress_embeds=True, nonce=nonce, **options)
+                finally:
+                    if attachment:
+                        attachment.close()
+                        attachment.fp.close()
                 sending = False
                 progress["sending"] = False
                 identifier = getattr(sent, "id", None)
@@ -311,6 +344,12 @@ async def _execute(ctx, plan, body, parts, progress):
                 url = f"https://discord.com/channels/{ctx.guild.id}/{channel.id}/{identifier}"
                 links.append(url)
                 ctx.source(url)
+                if index == 0 and asset and not any(
+                    item.filename == asset.image.filename and item.size == len(asset.image.data)
+                    for item in getattr(sent, "attachments", ())
+                ):
+                    return _receipt(plan["target"], links, len(parts), uncertain=True,
+                                    failure="Le message est publié. Discord n’a pas confirmé la pièce jointe attendue.")
     except (discord.Forbidden, discord.NotFound):
         return _receipt(plan["target"], links, len(parts), failure="Discord a refusé la publication. Les messages déjà confirmés restent publiés.")
     except EvoError as exc:
@@ -322,13 +361,14 @@ async def _execute(ctx, plan, body, parts, progress):
 
 
 async def execute_publication(ctx, canonical):
-    if (not isinstance(canonical, dict) or set(canonical) != _CANONICAL
+    expected = _CANONICAL | ({"affiche"} if getattr(ctx, "media_asset", None) is not None else set())
+    if (not isinstance(canonical, dict) or set(canonical) != expected
             or (canonical.get("guild"), canonical.get("actor"), canonical.get("channel"), canonical.get("trigger"))
             != (str(ctx.guild.id), str(ctx.member.id), str(ctx.channel.id), str(ctx.trigger_id))
             or not isinstance(canonical.get("target"), str) or _id(canonical["target"]) is None
             or type(canonical.get("apercu_fichier")) is not bool):
         raise EvoError("Cette publication ne correspond pas à la demande confirmée.")
-    body, parts = _text(canonical.get("texte"))
+    body, parts = _text(canonical.get("texte"), image_only=bool(getattr(ctx, "media_asset", None)))
     signature = canonical.get("signature")
     if not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature):
         raise EvoError("Signature de publication invalide.")
