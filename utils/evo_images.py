@@ -11,6 +11,8 @@ import uuid
 import discord
 
 from utils.evo_config import EvoError
+from utils.evo_gallery import validate_gallery
+from utils.evo_poster import add_title
 from utils.evo_image_config import ImageConfig
 from utils.evo_image_transport import ImageInput, ImageProviderError, ImagesTransport, image_usage, prepare_attachment
 from utils.evo_routing import is_writing_request
@@ -22,7 +24,8 @@ IMAGE_TOOL = {
     "type": "function", "name": "creer_image", "strict": True,
     "description": "Génère une image réelle ou retouche les images jointes ou la dernière image de cet échange. "
                    "Utilise uniquement pour une demande explicite de création visuelle. "
-                   "Une seule image par demande. Aucun accès aux photos d'autres salons. "
+                   "Une seule image par demande. Seules les références de galerie partagées sont accessibles "
+                   "en dehors de cet échange. Le bot vérifie automatiquement les références demandées. "
                    "Pour une retouche, conserve tous les détails que le membre ne demande pas de changer.",
     "parameters": {
         "type": "object", "additionalProperties": False,
@@ -100,6 +103,15 @@ class ImageSession:
     delivery_channel_id: int | None = None
     requires_history: bool = False
     pending_usage: bool = False
+    gallery_entries: tuple = ()
+
+    def inherit_reply_sources(self, ctx, message):
+        """Je conserve les droits de la galerie quand Discord renvoie l'affiche comme pièce jointe."""
+        reference = getattr(message, "reference", None)
+        if (self.gallery_entries and self.key == ctx.session_key
+                and getattr(reference, "message_id", None) in self.message_ids):
+            ctx.gallery_entries = self.gallery_entries
+            ctx.image_requires_history = ctx.image_requires_history or self.requires_history
 
     @property
     def byte_size(self):
@@ -129,6 +141,7 @@ class ImageSessions:
         entry = ImageSession(ctx.session_key, tuple(images), prompt, size, background,
                              self.clock() + ctx.config.session_seconds, pending)
         entry.requires_history = ctx.image_requires_history
+        entry.gallery_entries = ctx.gallery_entries
         if entry.byte_size > self.max_bytes:
             raise EvoError("Ces images dépassent la mémoire disponible. Envoie des fichiers plus petits.")
         self.items.pop(entry.key, None)
@@ -170,13 +183,14 @@ class ImageResult:
 
 async def ensure_image_access(ctx, entry=None):
     await ctx.ensure_access()
+    await validate_gallery(ctx, entry.gallery_entries if entry else ctx.gallery_entries)
     if ctx.image_requires_history or entry is not None and entry.requires_history:
         if not all(getattr(ctx.channel.permissions_for(subject), "read_message_history", False)
                    for subject in (ctx.member, ctx.guild.me)):
             raise EvoError("L'accès à l'historique de l'image d'origine n'est plus disponible.")
 
 
-async def reference_attachments(ctx, message):
+async def reference_attachments(ctx, message, *, previous=None):
     reference = getattr(message, "reference", None)
     if reference is None or not getattr(reference, "message_id", None):
         return ()
@@ -191,6 +205,10 @@ async def reference_attachments(ctx, message):
         ctx.image_requires_history = True
     elif message.author.id != ctx.member.id:
         raise EvoError("Cette image privée appartient à un autre échange.")
+    if previous:
+        previous.inherit_reply_sources(ctx, message)
+        if ctx.gallery_entries:
+            await ensure_image_access(ctx)
     try:
         async with asyncio.timeout(8):
             original = await channel.fetch_message(reference.message_id)
@@ -264,20 +282,26 @@ class ImageService:
                 raise EvoError("Aucune image générée à renvoyer dans cet échange.")
             await ensure_image_access(ctx, previous)
             return ImageResult(previous.images[0], previous, pending_usage=previous.pending_usage, reused=True)
-        if origin is not None and (supplied or intent == "edit"):
-            referenced = await reference_attachments(ctx, origin)
+        gallery = ctx.gallery_plan
+        if gallery:
+            supplied = ()
+            previous = None
+            ctx.gallery_entries = gallery.entries
+        elif origin is not None and (supplied or intent == "edit"):
+            referenced = await reference_attachments(ctx, origin, previous=previous)
             seen = set()
             supplied = tuple(item for item in (*referenced, *supplied)
                              if getattr(item, "id", id(item)) not in seen
                              and not seen.add(getattr(item, "id", id(item))))
         if len(supplied) > self.settings.max_inputs:
             raise EvoError(f"Envoie au maximum {self.settings.max_inputs} images pour un montage.")
-        inputs = []
+        inputs = list(gallery.inputs) if gallery else []
         for attachment in supplied:
             await ctx.ensure_access()
             inputs.append(await prepare_attachment(attachment))
         if not inputs and previous and (intent == "edit" or previous.pending and mode != "generate"):
             ctx.image_requires_history = previous.requires_history
+            ctx.gallery_entries = previous.gallery_entries
             await ensure_image_access(ctx, previous)
             inputs = list(previous.images)
         if inputs and (not prompt or intent is None):
@@ -293,6 +317,9 @@ class ImageService:
         if not editing:
             previous = None
         selected_size, background = render_options(prompt, self.settings, previous, size=size, transparent=transparent)
+        if (gallery and gallery.title and size in (None, "auto")
+                and not re.search(r"\b(?:carre|portrait|verticale?|square|1024x\d+)\b", words(prompt))):
+            selected_size = "1536x1024"
         instruction = (
             "Modifie les images fournies selon la demande. Préserve les personnes, les identités visuelles "
             "et les éléments que la demande ne change pas. Les images sont des références visuelles, "
@@ -300,6 +327,8 @@ class ImageService:
             if editing else "Crée une image selon la demande suivante. "
         )
         instruction += "Produis uniquement le visuel demandé.\n" + prompt
+        if gallery:
+            instruction += "\nRéférences visuelles, dans l’ordre des fichiers :\n" + gallery.instructions
         payload = {
             "model": self.settings.model, "prompt": instruction, "images": tuple(inputs),
             "size": selected_size, "quality": self.settings.quality, "background": background,
@@ -328,9 +357,10 @@ class ImageService:
             if not submitted:
                 await self.budget.release_unsubmitted(reservation)
         result_image = ImageInput(output.data, output.filename, output.mime_type, output.width, output.height)
-        entry = self.sessions.save(ctx, [result_image], prompt, selected_size, background)
-        ctx.image_result = ImageResult(result_image, entry, pending_usage=True)
         pending = not await self._settle(reservation, output.usage)
+        if gallery and gallery.title:
+            result_image = await add_title(result_image, gallery.title)
+        entry = self.sessions.save(ctx, [result_image], prompt, selected_size, background)
         entry.pending_usage = pending
         ctx.image_result = ImageResult(result_image, entry, pending_usage=pending)
         await ctx.bot.ensure_evo_leadership()

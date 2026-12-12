@@ -38,7 +38,7 @@ def enable_media(publication):
     ctx.config = replace(ctx.config, cooldown=0, daily_nano=1_000_000_000)
 
 
-@pytest.mark.parametrize("source", ["previous", "attached", "generate", "semantic"])
+@pytest.mark.parametrize("source", ["previous", "attached", "generate", "semantic", "gallery"])
 async def test_media_reaches_confirmed_destination_once(publication, monkeypatch, source):
     enable_media(publication)
     ctx = publication.ctx
@@ -65,8 +65,15 @@ async def test_media_reaches_confirmed_destination_once(publication, monkeypatch
 
         if source == "previous":
             cog._image_sessions.save(ctx, [image], "Affiche", "1024x1024", "auto")
-        attachments = (NS(id=55),) if source == "attached" else ()
-        if source == "generate":
+        attachments = (NS(id=55),) if source in {"attached", "gallery"} else ()
+        if source == "gallery":
+            request = "Crée une affiche du perso de Pandi avec son Tabi et publie-la dans #organisation"
+            character = {"kind": "personnage", "id": "pandi", "name": "Pandi", "owner_id": 3}
+            cog.gallery_store = NS(snapshot=AsyncMock(return_value={"entries": [character]}),
+                                   load=AsyncMock(return_value=input_image(color="blue")),
+                                   validate=AsyncMock())
+            monkeypatch.setattr("utils.evo_gallery.prepare_attachment", AsyncMock(return_value=image))
+        elif source == "generate":
             await cog._run(ctx, "Génère une affiche et publie-la avec une annonce", 700, send)
             assert "salon" in delivered[-1][0].lower() and not provider.calls
             assert ctx.session_key in cog._media_followups
@@ -76,9 +83,13 @@ async def test_media_reaches_confirmed_destination_once(publication, monkeypatch
                        else "Publie cette image dans organnisation")
         await cog._run(ctx, request, 701, send, attachments=attachments)
         proposal = cog._proposals[ctx.session_key]
-        expected = provider.result.data if source in {"generate", "semantic"} else image.data
+        expected = provider.result.data if source in {"generate", "semantic", "gallery"} else image.data
         assert delivered[-1][1] == expected and not publication.sent
-        assert len(provider.calls) == (1 if source in {"generate", "semantic"} else 0)
+        assert len(provider.calls) == (1 if source in {"generate", "semantic", "gallery"} else 0)
+        if source == "gallery":
+            assert provider.calls[0]["images"] == (input_image(color="blue"), image)
+            assert expected != image.data
+            cog.gallery_store.validate.assert_awaited()
         assert upload.await_count == (1 if source == "attached" else 0)
         if source in {"previous", "attached"}:
             assert not model_transport.calls
@@ -94,6 +105,91 @@ async def test_media_reaches_confirmed_destination_once(publication, monkeypatch
         assert not await proposal.text_decision(confirm, True)
         assert [row[:3] for row in uploads] == [(30, None if source in {"previous", "attached"} else body, expected)]
         assert "https://discord.com/channels/1/30/9001" in proposal.message.edit.await_args.kwargs["content"]
+
+
+@pytest.mark.parametrize("verb", ["Crée", "Génère"])
+async def test_gallery_partial_files_survive_publication_destination_question(publication, monkeypatch, verb):
+    enable_media(publication)
+    ctx = publication.ctx
+    files = {51: input_image("Pandi.png", "red"), 52: input_image("Tabi.png", "green")}
+    monkeypatch.setattr("utils.evo_gallery.prepare_attachment", AsyncMock(side_effect=lambda item: files[item.id]))
+    async with native_agent(ctx, publication_response("Bravo Pandi !")) as (engine, model, budget):
+        cog, _ = configure_cog(publication, engine, budget, monkeypatch)
+        provider = ImageTransport()
+        cog._images = ImageService(ctx.config, budget, cog._image_sessions, settings=ImageConfig(), transport=provider)
+        cog.gallery_store = NS(snapshot=AsyncMock(return_value={"entries": []}), validate=AsyncMock())
+
+        async def message(identifier, text, *, reply_to=None, file=None):
+            reference = NS(message_id=reply_to) if reply_to else None
+            request = source_message(ctx, identifier, text, reference)
+            request.attachments = [NS(id=file)] if file else []
+            request.reply.return_value = NS(id=identifier + 100, channel=ctx.channel, edit=AsyncMock())
+            await cog.on_message(request)
+            return request.reply.await_args.args[0]
+
+        try:
+            question = f"<@99> {verb} une affiche du perso de Pandi avec son Tabi et publie-la"
+            assert "Pandi" in await message(1000, question)
+            assert "Tabi" in await message(1001, "", reply_to=1100, file=51)
+            assert "salon" in await message(1002, "", reply_to=1101, file=52)
+            assert not provider.calls and not model.calls and not publication.sent
+            preview = await message(1003, "#organisation", reply_to=1102)
+            assert "Confirmation" in preview and not publication.sent
+            assert len(provider.calls) == len(model.calls) == 1
+            assert provider.calls[0]["images"] == (files[51], files[52])
+            assert not cog._gallery_pending and not cog._media_followups
+        finally:
+            await cog.cog_unload()
+
+
+@pytest.mark.parametrize("action", ["edit", "publish", "edit_then_publish"])
+async def test_reply_to_gallery_image_keeps_revocation_checks(publication, monkeypatch, action):
+    enable_media(publication)
+    ctx = publication.ctx
+    original = input_image()
+    entry = {"id": "pandi", "name": "Pandi", "kind": "personnage", "owner_id": 3}
+    message = NS(id=101, channel=ctx.channel, attachments=[NS(id=55)])
+    monkeypatch.setattr(discord.TextChannel, "fetch_message", AsyncMock(return_value=message))
+    monkeypatch.setattr("utils.evo_images.prepare_attachment", AsyncMock(return_value=original))
+    monkeypatch.setattr("utils.evo_media.prepare_attachment", AsyncMock(return_value=original))
+    async with native_agent(ctx) as (engine, model, budget):
+        cog, _ = configure_cog(publication, engine, budget, monkeypatch)
+        provider = ImageTransport()
+        cog._images = ImageService(ctx.config, budget, cog._image_sessions, settings=ImageConfig(), transport=provider)
+        cog.gallery_store = NS(validate=AsyncMock())
+        ctx.gallery_entries = (entry,)
+        session = cog._image_sessions.save(ctx, [original], "Pandi", "1024x1024", "auto")
+        cog._image_sessions.remember(session, message)
+        ctx.gallery_entries = ()
+        withdrawn = EvoError("Cette capture a été retirée.")
+        try:
+            if action != "publish":
+                if action == "edit":
+                    cog.gallery_store.validate.side_effect = withdrawn
+                edit = source_message(ctx, 102, "<@99> Ajoute un fond bleu", NS(message_id=101))
+                edit.reply.return_value = NS(id=103, channel=ctx.channel)
+                await cog.on_message(edit)
+                if action == "edit":
+                    assert "retirée" in edit.reply.await_args.args[0]
+                    assert not provider.calls and not publication.sent
+                    return
+                assert len(provider.calls) == 1
+                assert cog._image_sessions.get(ctx.session_key).gallery_entries == (entry,)
+                message.id = 103
+            request = source_message(ctx, 104, "<@99> Publie cette image dans #organisation",
+                                     NS(message_id=message.id))
+            request.reply.return_value = NS(id=105, channel=ctx.channel, edit=AsyncMock())
+            await cog.on_message(request)
+            assert not publication.sent and not model.calls
+            preview = cog._proposals[ctx.session_key]
+            assert preview.ctx.media_asset.gallery_entries == (entry,)
+            cog.gallery_store.validate.side_effect = withdrawn
+            confirmation = source_message(ctx, 106, "confirme", NS(message_id=105))
+            await cog.on_message(confirmation)
+            assert not publication.sent
+            assert "retirée" in preview.message.edit.await_args.kwargs["content"]
+        finally:
+            await cog.cog_unload()
 
 
 @pytest.mark.parametrize("needs_details", [False, True])

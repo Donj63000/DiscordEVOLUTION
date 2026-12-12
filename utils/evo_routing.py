@@ -20,6 +20,9 @@ _TRANSFORM = re.compile(_POLITE + r"(?:reformule|reformuler|reecris|reecrire|"
 _TEXT = r"(?:message|texte|annonce|poeme|lettre|paragraphe|phrase|brouillon|email|mail|sms|blague|slogan|code|script)"
 _DRAFT = re.compile(_POLITE + r"(?:redige|rediger|ecris|ecrire|cree|creer|compose|composer) "
                     r"(?:(?:moi|nous) )?(?:(?:un|une|le|la|mon|ma|notre|ce|cette) )?" + _TEXT + r"\b")
+_VISUAL = re.compile(_POLITE + r"(?:creer?|generer?|dessiner?|illustrer?) "
+                     r"(?:(?:moi|nous) )?(?:(?:une?|le|la|l|mon|ma|notre|ce|cette) )?"
+                     r"(?:image|photo|affiche|illustration|visuel|poster|banniere)\b")
 _EDIT = re.compile(_POLITE + r"(?:ajoute|ajouter|supprime|supprimer|retire|retirer|"
                    r"enleve|enlever|ameliore|ameliorer|rends|rendre)\b")
 _LOOKUP = re.compile(
@@ -72,14 +75,21 @@ def _publication_instruction(question: str) -> tuple[str, str, dict[int, str]]:
 
 def _publication_header(instruction: str) -> str:
     verb = re.search(r"\b(?:publie[rz]?|publiez|poste[rz]?|postez|envoie|envoyer|envoyez|annonce[rz]?|"
-                     r"r[eé]dige[rz]?|[eé]cris|[eé]crire|cr[eé]e[rz]?|compose[rz]?)\b", instruction, re.I)
+                     r"r[eé]dige[rz]?|[eé]cris|[eé]crire|cr[eé]e[rz]?|g[eé]n[eè]re[rz]?|"
+                     r"dessine[rz]?|illustre[rz]?|compose[rz]?)\b", instruction, re.I)
     if verb:
         body = re.search(r"\b(?:(?:pour|afin de)\s+(?:dire|annoncer|expliquer|informer|pr[eé]venir|pr[eé]senter)|"
                          r"disant|annon[çc]ant|que|qui|dans lequel|dans laquelle|avec le texte)\b",
                          instruction[verb.end():], re.I)
         if body:
             cut = verb.end() + body.start()
-            instruction = instruction[:cut] + ' ' * (len(instruction) - cut)
+            end = len(instruction)
+            if _VISUAL.match(_words(instruction[:cut])):
+                action = re.search(r"\b(?:et|puis|ensuite)\s+(?:publie[rz]?|poste[rz]?|"
+                                   r"envoie|envoyer|envoyez)\b", instruction[cut:], re.I)
+                if action:
+                    end = cut + action.start()
+            instruction = instruction[:cut] + ' ' * (end - cut) + instruction[end:]
     return instruction
 
 
@@ -216,7 +226,8 @@ def publication_read_request(question: str) -> str | None:
     mutation = chained and re.match(_POLITE + r"(?:cree|creer|annule|annuler|modifie|modifier|supprime|supprimer|"
                                     r"retire|retirer|ajoute|ajouter|renomme|renommer|attribue|attribuer|"
                                     r"bannis|bannir|exclus|exclure|expulse|expulser|organise|organiser|inscris|inscrire)\b", key)
-    if not (lookup or query or mutation and not is_writing_request(request[start:end])):
+    if not (lookup or query or mutation and not _VISUAL.match(key)
+            and not is_writing_request(request[start:end])):
         return None
     return request[start:end].strip(" \t\r\n,;.!?") or None
 

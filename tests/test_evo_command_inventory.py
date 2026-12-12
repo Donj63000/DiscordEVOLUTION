@@ -40,13 +40,15 @@ async def test_every_installed_command_has_an_adapter_or_an_existing_policy(slas
     cog = SlashCommandsCog(slash_bot)
     cog.register_commands()
     routes = {" ".join(path) for path in cog.routes}
-    from utils.command_policy import MANUAL_STAFF_COMMANDS
+    from utils.command_policy import MANUAL_GALLERY_COMMANDS, MANUAL_STAFF_COMMANDS
 
     assert routes <= _MEMBER | _STAFF | _ACTIVITY_ROUTES | MANUAL_STAFF_COMMANDS
     assert not MANUAL_STAFF_COMMANDS.intersection(_MEMBER | _STAFF | _ACTIVITY_ROUTES | NATIVE_STAFF | NATIVE_MEMBER)
     native = {cmd.qualified_name for cmd in slash_bot.tree.walk_commands()
               if isinstance(cmd, app_commands.Command) and cmd.qualified_name not in routes}
-    assert native - {"evo"} <= NATIVE_MEMBER | NATIVE_STAFF
+    assert MANUAL_GALLERY_COMMANDS == {name for name in native if name.startswith("evo-galerie ")}
+    assert MANUAL_GALLERY_COMMANDS.isdisjoint(NATIVE_MEMBER | NATIVE_STAFF)
+    assert native - {"evo"} - MANUAL_GALLERY_COMMANDS <= NATIVE_MEMBER | NATIVE_STAFF
     assert {"profil importer", "ticket", "avis", "clear console"} <= routes
     assert {"perco", "organisation", "exo", "enquete", "evo-budget", "evo-oublier", "evo-exo"} <= native
     assert cog.activity_context_menu.name == "Créer une activité"

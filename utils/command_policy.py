@@ -18,7 +18,11 @@ OPENAI_COMMANDS = frozenset({
 BUILD_MAINTENANCE = True
 BUILD_MAINTENANCE_REASON = "Evolution Build est temporairement indisponible pour maintenance."
 BUILD_COMMANDS = frozenset({"build"})
-EVO_COMMANDS = frozenset({"evo", "evo-oublier", "evo-budget"})
+EVO_COMMANDS = frozenset({"evo", "evo-oublier", "evo-budget", "evo-galerie"})
+MANUAL_GALLERY_COMMANDS = frozenset(
+    f"evo-galerie {name}" for name in
+    ("configurer", "importer", "personnage", "style", "reference", "liste", "voir", "supprimer")
+)
 MANUAL_STAFF_COMMANDS = frozenset({"annonce-verifier"})
 RETIRED_COMMANDS = frozenset({"event-rapide"})
 MANAGED_UNAVAILABLE_ROOTS = GEMINI_COMMANDS | OPENAI_COMMANDS | RETIRED_COMMANDS | EVO_COMMANDS | BUILD_COMMANDS

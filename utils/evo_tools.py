@@ -19,6 +19,7 @@ from utils.drop_calculator import (
     personal_rate, rate_bounds, source_count, threshold_met,
 )
 from utils.evo_config import EvoError
+from utils.evo_gallery import TOOLS as GALLERY_TOOLS, search_gallery
 from utils.evo_jobs import JobDirectory, artisan_question, canonical_job
 from utils.evo_builds import suggest as suggest_build, summarize as summarize_build
 from utils.evo_equipment import (
@@ -38,6 +39,7 @@ from utils.evo_discord_reading import NATIVE_READS, encode_native, native_questi
 from utils.xixou_api import monster_drop_sources, monster_record
 
 log = logging.getLogger(__name__)
+GALLERY_KINDS = {name: kind for kind, name in GALLERY_TOOLS.items()}
 
 
 def text(*, nullable=False, maximum=120):
@@ -105,6 +107,15 @@ TOOLS = [
     tool("membre", "Identifie un membre, ses données Discord et son profil Dofus déclaré. "
          "Pour les rôles et leur pagination utilise membre_discord.",
          {"nom": text()}, "guild"),
+    tool("rechercher_personnage_visuel", "Vérifie les captures de personnage partagées dans la "
+         "galerie de la guilde. Indique son nom ou la mention du propriétaire. Noms et total uniquement.",
+         {"nom": {**text(maximum=100), "minLength": 1}}, "guild"),
+    tool("rechercher_visuels_guilde", "Liste les visuels de style de la galerie de guilde. "
+         "Nom exact ou chaîne vide pour tous les styles. Noms et total uniquement.",
+         {"nom": text(maximum=100)}, "guild"),
+    tool("rechercher_reference_jeu", "Vérifie par nom les références visuelles de jeu partagées "
+         "dans la galerie, par exemple un objet ou une monture. Noms et total uniquement.",
+         {"nom": {**text(maximum=100), "minLength": 1}}, "guild"),
     tool("artisans", "Métiers déclarés via /job, niveau minimal inclusif. "
          "artisans contient les membres identifiés ; declarations_a_verifier contient les noms déclarés "
          "à afficher avec leur réserve, jamais comme comptes Discord confirmés. "
@@ -194,6 +205,10 @@ def schemas_for(question: str, *, current_request: str | None = None) -> list[di
          {"guilde", "membre", "artisans", "definir_mon_metier", "supprimer_mon_metier"}),
         (r"guilde|discord|serveur|evolution|regle|regles|reglement|histoire|existe|connaissances_guilde",
          {"guilde", "connaissances_guilde", "membre"}),
+        (r"galerie|captures?|screens?|screenshots?|visuels?|avatars?|references? (?:de jeu|visuelles?)|"
+         r"(?:images?|photos?|affiches?|portraits?|style) (?:de |du |d |pour |deja |precedent)|"
+         r"(?:anciennes?|anciens?) (?:images?|photos?|affiches?)",
+         {"rechercher_personnage_visuel", "rechercher_visuels_guilde", "rechercher_reference_jeu"}),
         (r"salon|resume|resumer|conversation_salon", {"conversation_salon", "guilde"}),
     )
     selected = set()
@@ -234,7 +249,7 @@ def requires_evidence(question):
         return True
     key = search_key(question)
     return bool(re.search(
-        r"\b(?:dofus|retro|guilde|evolution|discord|membres?|profils?|metiers?|artisans?|"
+        r"\b(?:dofus|retro|guilde|galerie|evolution|discord|membres?|profils?|metiers?|artisans?|"
         r"tailleurs?|bijoutiers?|cordonniers?|paysans?|boulangers?|bucherons?|alchimistes?|"
         r"mineurs?|pecheurs?|bouchers?|chasseurs?|poissonniers?|forgerons?|sculpteurs?|"
         r"costumages?|joaillomages?|cordomages?|forgemages?|sculptemages?|"
@@ -463,9 +478,15 @@ class EvoTools:
                     value = await dispatch_build(name, ctx, **params)
                 elif name in NATIVE_READS:
                     value = await read_native(ctx, name, params)
+                elif name in GALLERY_KINDS:
+                    kind = GALLERY_KINDS[name]
+                    query = params["nom"].strip()
+                    if not query and kind != "style":
+                        raise EvoError("Précise le nom à rechercher dans la galerie.")
+                    value = await search_gallery(ctx, kind, query=query)
                 else:
                     value = await getattr(self, "do_" + name)(ctx, **params)
-            if name not in {"consulter_site", "rechercher_web"}:
+            if name not in {"consulter_site", "rechercher_web"} and name not in GALLERY_KINDS:
                 self._sources(ctx, value)
             return self.encode_result(name, value)
         except EvoError as exc:

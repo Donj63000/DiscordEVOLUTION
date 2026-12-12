@@ -10,6 +10,7 @@ import time
 import discord
 
 from utils.evo_config import EvoError
+from utils.evo_gallery import GalleryPending, validate_gallery
 from utils.evo_images import ensure_image_access, reference_attachments, words
 from utils.evo_image_transport import ImageInput, prepare_attachment
 from utils.evo_routing import publication_target
@@ -21,10 +22,12 @@ log = logging.getLogger(__name__)
 
 def standalone_image(question):
     key = words(question)
-    if re.search(r"\b(?:et|puis|ensuite|apres quoi|avant de|afin de)\b|[;\n]", question.casefold()):
+    subject = re.sub(r"\b(?:et )?(?:pour|afin de) (?:annoncer|celebrer|feter|feliciter)\b", "", key)
+    if re.search(r"\b(?:et|puis|ensuite|apres quoi|avant de|afin de)\b", subject) or re.search(r"[;\n]", question):
         return False
     return bool(re.match(
-        r"^(?:(?:evo|stp|svp|peux tu|pourrais tu|tu peux) )*(?:gener\w*|cre[ez]\w*|fais|dessin\w*|"
+        r"^(?:(?:evo|stp|svp|peux tu|pourrais tu|tu peux|tu pourrais) )*(?:(?:me|nous) )?"
+        r"(?:gener\w*|cre[ez]\w*|fais|dessin\w*|"
         r"illustr\w*|remplace|retouch\w*|modifi\w*|ajoute|supprime|retire|enleve|rends|garde|change|"
         r"transforme|refais|recadr\w*|fusionne|combine|ameliore|renvoie|reposte|remontre|recupere|"
         r"mets|regenere|plus|moins|une autre|en|sur|avec|sans)\b", key))
@@ -76,6 +79,7 @@ class MediaAsset:
     digest: str
     session_key: tuple
     requires_history: bool
+    gallery_entries: tuple = ()
 
     def file(self):
         return discord.File(BytesIO(self.image.data), filename=self.image.filename)
@@ -92,6 +96,7 @@ async def validate_asset(ctx, target):
         return
     if asset.session_key != ctx.session_key or len(asset.image.data) > min(ctx.guild.filesize_limit, 8 * 1024 ** 2):
         raise EvoError("Cette affiche est trop volumineuse ou appartient à un autre échange.")
+    await validate_gallery(ctx, asset.gallery_entries, target)
     if asset.requires_history:
         ctx.image_requires_history = True
         await ensure_image_access(ctx)
@@ -105,26 +110,29 @@ async def prepare_asset(ctx, service, sessions, intent, supplied, origin, previo
     if getattr(ctx, "media_asset", None):
         return
     await ctx.ensure_access()
-    if intent["source"] == "reprendre" or supplied:
-        attachments = supplied or (await reference_attachments(ctx, origin) if origin is not None else ())
+    if intent["source"] == "reprendre":
+        previous = sessions.get(ctx.session_key)
+        attachments = supplied
+        if not attachments and origin is not None:
+            attachments = await reference_attachments(ctx, origin, previous=previous)
         if len(attachments) > 1:
             raise EvoError("Précise une seule affiche à joindre.")
         if attachments:
             image = await prepare_attachment(attachments[0])
         else:
-            previous = sessions.get(ctx.session_key)
             if previous is None or previous.token != previous_token or len(previous.images) != 1:
                 raise EvoError("L’affiche demandée est absente ou a expiré. Joins-la dans cette conversation.")
             await ensure_image_access(ctx, previous)
             ctx.image_requires_history = previous.requires_history
+            ctx.gallery_entries = previous.gallery_entries
             image = previous.images[0]
     else:
         images = await service()
         result = await images.handle(ctx, "Affiche pour cette demande : " + prompt[:1800], ctx.trigger_id,
-                                     mode="generate")
+                                     mode="generate", attachments=supplied, origin=origin)
         image = result.image
     ctx.media_asset = MediaAsset(image, hashlib.sha256(image.data).hexdigest(),
-                                ctx.session_key, ctx.image_requires_history)
+                                ctx.session_key, ctx.image_requires_history, ctx.gallery_entries)
     log.debug("evo media prepared operation=%s source=%s bytes=%s", intent["operation"], intent["source"], len(image.data))
 
 
@@ -137,6 +145,7 @@ class MediaFollowup:
     previous_token: str | None
     expires: float
     message_id: int | None = None
+    gallery_pending: GalleryPending | None = None
 
     def resume(self, answer, *, is_reply=False):
         if (time.monotonic() >= self.expires or len(answer) > 350 or not answer.strip()

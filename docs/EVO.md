@@ -9,8 +9,10 @@ demandées. Les commandes classiques restent disponibles.
 
 ## 1. Ce qui est installé
 
-`/evo question:...` répond en français, en texte, avec un ton de camarade de guilde.
-Aucun panneau, bouton ou formulaire n'est nécessaire. Exemple :
+`/evo question:...` répond en français et peut aussi créer ou retoucher une image.
+Une commande vide affiche une aide locale. Pour consulter les capacités actives dans
+ton salon, essaie `/evo question:liste tes outils`, `Evo, liste tes outils` ou le
+message texte `/evo liste tes outils`. Cette aide ne consomme aucun crédit IA.
 
 ```text
 /evo question:Où drop cette ressource avec 435 PP ?
@@ -27,15 +29,17 @@ Une mention directe fonctionne également : `@Evolution Où drop cette ressource
 Elle peut démarrer la première conversation, sans `/evo` préalable. Une mention seule
 reçoit une invitation locale à poser une question, sans génération.
 
-Toutes les réponses de conversation sont visibles par les personnes ayant accès au
-salon, y compris les messages d'erreur. Les salons Staff sont acceptés, ainsi que les
+Par défaut, les réponses sont visibles dans le salon. Avec `/evo prive:true`,
+la réponse est éphémère. Les salons Staff sont acceptés, ainsi que les
 fils, les publications de forum et les chats des salons vocaux. Le membre et le bot
 doivent pouvoir lire et écrire ; un fil privé exige aussi leur appartenance au fil
 ou la permission de gérer les fils. Les fils archivés doivent être rouverts.
-`#console` et ses fils restent réservés au stockage. L'option `prive` est retirée.
+`#console` et ses fils restent réservés au stockage.
 Les ateliers personnels `/exo`
 restent privés jusqu'au partage explicite de leur état courant. La mémoire est séparée
-par serveur, salon et membre. Les mentions de rôle ou `@everyone` ne déclenchent rien.
+par serveur, salon, membre et visibilité. En tête de message, le rôle géré du bot
+ou le rôle facultatif `EVO_HELP_ROLE_ID` déclenche uniquement un conseil local pour
+appeler Evo. Les autres rôles et `@everyone` ne sont pas des appels au bot.
 
 `/evo-oublier` efface son contexte du bot et annule sa demande en cours, sans
 génération IA. Les messages déjà publiés et les données déjà envoyées au fournisseur
@@ -47,6 +51,60 @@ de Xixou, sans appeler le modèle. `/evo-budget initialiser:true` crée uniqueme
 le premier registre, après vérification de son absence. Un registre existant ou
 illisible ne peut pas être remplacé. Les confirmations administratives restent
 éphémères, tout comme celle de `/evo-oublier`.
+
+### Galerie et affiches de guilde
+
+1. Le Staff lance `/evo-galerie configurer salon:#bot-discord-evolution` en
+   sélectionnant le salon dans Discord. Le bot enregistre son identifiant.
+   Autoriser ce salon dans `EVO_CHANNEL_IDS` et `EVO_HISTORY_CHANNEL_IDS` si
+   ces listes sont renseignées. Evo et le membre doivent pouvoir lire son
+   historique. Les sources d'un salon restreint restent dans ce salon.
+2. Avec `/evo-galerie importer`, le Staff parcourt les pièces jointes par lots de
+   100 messages et pages de 10 images. L’option `message` accepte aussi l’identifiant
+   d’un message précis. Choisir l’image, sa catégorie et son nom. Vérifier l’aperçu
+   puis confirmer. Les autres images du salon ne sont pas ajoutées à la galerie.
+3. Le Staff peut aussi déposer une référence avec `/evo-galerie reference nom:Tabi image:…`
+   et une illustration avec `/evo-galerie style nom:Evolution image:…`. Le champ
+   `modele` propose à la place quatre illustrations installées avec le bot.
+4. Chaque joueur peut partager sa capture avec `/evo-galerie personnage nom:Pandi image:…`.
+   Le nom doit correspondre à son pseudo Discord, son profil, son principal ou une
+   mule déclarée. Si nécessaire, utiliser `/membre principal` ou `/membre ajouter-mule`.
+   Quand le Staff désigne un autre joueur, ce joueur doit ouvrir l’aperçu privé
+   puis autoriser le partage. La consultation et les créations sont accessibles
+   aux membres autorisés de la guilde. Les images utilisées pour une génération
+   sont transmises à OpenAI.
+5. `/evo-galerie liste page:1` affiche les noms et codes. Utiliser
+   `/evo-galerie voir nom:Pandi` ou fournir le code pour lever une ambiguïté.
+   Avec `/evo-galerie supprimer code:…`, le propriétaire ou le Staff peut retirer
+   une référence après confirmation. Les créations déjà publiées et le message
+   d’origine d’un import restent sur Discord.
+
+Exemple de demande dans le salon
+
+> Evo, peux-tu me créer une image dans le style de la guilde pour annoncer que Pandi a enfin son Tabi ?
+
+Evo recherche la capture de Pandi, la référence du Tabi et un ou deux exemples
+du style Evolution. À défaut de référence de jeu, il tente une correspondance
+exacte au wiki en excluant les certificats et cadeaux. S’il manque une image,
+répondre avec les fichiers dans l’ordre demandé, ou utiliser
+`/evo question:reprendre image1:…` dans le même salon et avec la même visibilité.
+Après un dépôt dans la galerie, **Reprendre la création** relance la vérification.
+Cette attente expire après 15 minutes. Un fichier fourni pour le montage seul
+n’est pas ajouté à la galerie. `/evo-oublier` annule le suivi et conserve les
+partages explicitement enregistrés.
+
+La création utilise jusqu’à quatre images au total selon `EVO_IMAGE_MAX_INPUTS`.
+Le titre de réussite est composé localement sur le PNG. « Pour annoncer » livre
+l’image dans la conversation. Une demande explicite de publication ailleurs
+nécessite toujours une confirmation. Vérifier dans `/evo-budget` la réservation
+image et le budget journalier disponible avant le premier essai.
+
+Le registre épinglé `===EVO-GALERIE===` dans `#console` conserve les associations
+et empreintes. Un dépôt direct nécessite aussi un emplacement épinglé pour sa
+copie normalisée. Les imports restent liés aux pièces jointes Discord d’origine.
+Lors d’un changement de salon, les imports de l’ancien salon deviennent
+indisponibles. Les dépôts directs restent partagés. Prévoir les droits de
+lecture, écriture, ajout de fichiers et épinglage du bot dans `#console`.
 
 ### Rédaction et mode approfondi
 
@@ -143,11 +201,16 @@ d'édition du panneau Exo bloque le partage jusqu'à resynchronisation ou réouv
 | `definir_mon_metier` / `supprimer_mon_metier` | Modification de ses métiers déclarés, avec sauvegarde vérifiée. |
 | `conversation_salon` | Au plus 15 messages récents du salon courant, après activation explicite. |
 | `aide_bot` / `catalogue_commandes` | Commandes installées et autorisées, avec recherche et pagination. |
+| `rechercher_personnage_visuel` / `rechercher_visuels_guilde` / `rechercher_reference_jeu` | Noms partagés et nombres de résultats dans la galerie, sans lien de téléchargement. |
+| `creer_image` / `associer_visuel` | Création ou retouche et préparation d'une affiche à confirmer. |
 | `consulter_site` | Deux pages publiques Moon-Bot ou officielles Dofus Rétro, extraits ciblés et cache de dix minutes. |
 | `rechercher_web` | Une recherche OpenAI par demande, opt-in ; filtre Rétro ou sujet général, citations vérifiées et frais dans le registre. |
 | `demander_precision` | Demande une précision sans deuxième génération inutile. |
 
 Evo peut découvrir les outils par domaine et enchaîner des lectures selon les résultats.
+Si le modèle demande plusieurs domaines, Evo rassemble les outils autorisés.
+Les autres appels du même tour restent sans effet et doivent être sélectionnés
+de nouveau après la découverte, dans les limites déjà configurées.
 Les outils de lecture Discord distinguent les rôles et membres du serveur des profils
 Dofus déclarés. Une liste indique sa portée, sa pagination et les éventuelles limites du cache.
 Le bouton **Détails** présente au demandeur les outils sélectionnés et leurs résultats.
@@ -447,7 +510,10 @@ sont pas recopiées dans une réponse publique.
 
 > Evo est un assistant IA. Tes questions, le contexte court de ta discussion avec
 > lui et les résultats nécessaires des outils sont transmis à OpenAI. Ne lui envoie
-> pas de secrets ni d'informations sensibles. Toutes les réponses sont publiques.
+> pas de secrets ni d'informations sensibles. Les réponses sont publiques par défaut.
+> Les captures que tu partages dans la galerie sont réutilisables par les membres
+> autorisés et peuvent être transmises à OpenAI. Pour retirer un partage, utilise
+> `/evo-galerie supprimer`.
 > `/evo-oublier` efface son contexte dans le bot. La lecture de
 > l'historique n'est possible que dans les salons expressément annoncés par le Staff.
 

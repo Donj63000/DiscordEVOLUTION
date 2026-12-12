@@ -192,7 +192,7 @@ async def test_active_sync_removes_legacy_root_even_with_ai_enabled(
     names = {call.args[0] for call in sync_bot.tree.remove_command.call_args_list}
     expected = {"annonce-config", "event-rapide"}
     if not evo_enabled:
-        expected.update({"evo", "evo-budget", "evo-oublier"})
+        expected.update({"evo", "evo-budget", "evo-oublier", "evo-galerie"})
     expected.add("build")
     assert names == expected
     sync_bot.tree.sync.assert_awaited_once_with(guild=discord.Object(id=100))

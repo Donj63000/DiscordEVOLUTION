@@ -1,6 +1,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import json
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -87,6 +88,98 @@ async def test_semantic_discovery_then_second_read_uses_observed_role_id(native_
         assert [name for name, _, _ in reads] == ["roles_discord", "membres_role_discord"]
         assert reads[1][1]["role"] == reads[0][2]["roles"][0]["id"]
         assert "Alex" in rendered and len(transport.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_mixed_discovery_defers_image_until_explicit_reselection(native_ctx):
+    native_ctx.config = replace(native_ctx.config, max_calls=3)
+    native_ctx.image_handler = AsyncMock(return_value="Image prête.")
+    drawing = {"prompt": "Première idée", "mode": "generation", "format": "carre",
+               "fond_transparent": False}
+    revised = {**drawing, "prompt": "Pandi et son Tabi"}
+    first = response([
+        function("creer_image", drawing, "image"),
+        function("decouvrir_outils", {"domaine": "discord"}, "discover"),
+    ])
+    second = response([function("creer_image", revised, "reselected")])
+    async with native_agent(native_ctx, first, second) as (agent, transport, budget):
+        result = await agent.answer(native_ctx, "Crée un portrait de guilde pour Pandi", 9831)
+        assert result == "Image prête."
+        native_ctx.image_handler.assert_awaited_once_with(**revised)
+        assert (await budget.status())["calls"] == 2
+        retry = transport.calls[1]
+        assert retry["parallel_tool_calls"]
+        tools = {spec["name"] for spec in retry["tools"]}
+        assert {"creer_image", "roles_discord"} <= tools and "decouvrir_outils" not in tools
+        outputs = [item for item in retry["input"] if item.get("type") == "function_call_output"]
+        assert [item["call_id"] for item in outputs] == ["image", "discover"]
+        assert "non exécuté" in json.loads(outputs[0]["output"])["statut"]
+        assert "roles_discord" in json.loads(outputs[1]["output"])["outils_disponibles"]
+
+
+@pytest.mark.asyncio
+async def test_mixed_discovery_does_not_bind_or_replay_visual(native_ctx):
+    native_ctx.media_routing_needed = True
+    native_ctx.bind_media = Mock()
+    first = response([
+        function("associer_visuel", {"operation": "publication", "source": "generer",
+                                     "prompt": "Image de guilde"}, "visual"),
+        function("decouvrir_outils", {"domaine": "images"}, "discover"),
+    ])
+    second = response([function("demander_precision", {"question": "Quel personnage ?"}, "clarify")])
+    async with native_agent(native_ctx, first, second) as (agent, transport, _):
+        result = await agent.answer(native_ctx, "Fais une illustration de la guilde", 9832)
+        assert result == "Quel personnage ?" and native_ctx.needs_clarification
+        native_ctx.bind_media.assert_not_called()
+        assert len(transport.calls) == 2 and not native_ctx.proposal
+
+
+@pytest.mark.asyncio
+async def test_discovery_batch_merges_authorized_domains_and_counts_each_once(native_ctx):
+    native_ctx.config = replace(native_ctx.config, max_calls=3, max_tools=3)
+    first = response([
+        function("decouvrir_outils", {"domaine": "discord"}, "discord"),
+        function("decouvrir_outils", {"domaine": "jeu_et_equipements"}, "game"),
+        function("decouvrir_outils", {"domaine": "discord"}, "repeat"),
+    ])
+    second = response([function("membres_role_discord", {
+        "role": "Staff", "recherche": "", "page": 1,
+    }, "members")])
+    async with native_agent(native_ctx, first, second) as (agent, transport, _):
+        result = await agent.answer(native_ctx, "Qui s'occupe de nous ici ?", 9833)
+        assert "Alex" in result
+        retry = transport.calls[1]
+        tools = {spec["name"] for spec in retry["tools"]}
+        assert {"membres_role_discord", "fiche_objet"} <= tools
+        assert "decouvrir_outils" not in tools and not any(n.startswith("admin_") for n in tools)
+        outputs = [item for item in retry["input"] if item.get("type") == "function_call_output"]
+        assert [item["call_id"] for item in outputs] == ["discord", "game", "repeat"]
+        assert outputs[0]["output"] == outputs[-1]["output"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_tools", "domains", "retries"), [
+    (1, ["discord"], 0),
+    (2, ["discord", "jeu_et_equipements"], 0),
+    (5, ["discord", "inconnu"], 0),
+    (5, ["discord"], 1),
+])
+async def test_unavailable_excess_or_repeated_discovery_has_no_side_effects(
+        native_ctx, max_tools, domains, retries):
+    native_ctx.config = replace(native_ctx.config, max_calls=4, max_tools=max_tools)
+    native_ctx.image_handler = AsyncMock()
+    batch = response([
+        function("creer_image", {"prompt": "Pandi", "mode": "generation", "format": "carre",
+                                 "fond_transparent": False}, "image"),
+        *(function("decouvrir_outils", {"domaine": group}, group) for group in domains),
+    ])
+    async with native_agent(native_ctx, batch, batch) as (agent, transport, budget):
+        with pytest.raises(EvoError, match="Précise"):
+            await agent.answer(native_ctx, "Crée un portrait de guilde pour Pandi", 9834)
+        assert len(transport.calls) == 1 + retries
+        assert (await budget.status())["calls"] == 1 + retries
+        native_ctx.image_handler.assert_not_awaited()
+        assert not native_ctx.proposal
 
 
 @pytest.mark.asyncio

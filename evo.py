@@ -17,12 +17,23 @@ from utils.evo_agent import EvoAgent, MeteredModel
 from utils.evo_budget import Budget
 from utils.evo_budget_store import ConsoleBudgetStore, MARKER as BUDGET_MARKER
 from utils.evo_config import EvoConfig, EvoError, NANO
+from utils.evo_help import (
+    MENTION_HELP, PLAIN_EVO, QUESTION_HELP, ROLE_HELP, addresses_help_role, help_request,
+    image_diagnostic, tool_inventory,
+)
 from utils.evo_messages import split_messages
+from utils.evo_gallery import GalleryPending, gallery_brief, matching, prepare_gallery
+from utils.evo_gallery_store import GalleryStore
+from utils.evo_gallery_ui import GalleryCommands, ResumeGallery
+from utils.evo_image_config import ImageConfig
 from utils.evo_operations import Approval, check_sources, confirmation_choice, prepare_image_only, private_by_default
 from utils.evo_routing import publication_target
 from utils.evo_safety import ToolContext, clean, output_text
 from utils.evo_exo import share_session, revoke_session, clear_member_shares, clear_shares
-from utils.evo_images import ImageResult, ImageService, ImageSession, ImageSessions, ensure_image_access, image_intent
+from utils.evo_images import (
+    ImageResult, ImageService, ImageSession, ImageSessions, ensure_image_access, image_intent,
+    reference_attachments,
+)
 from utils.evo_image_ui import ImageActions
 from utils.evo_media import MediaFollowup, image_only_publication, media_request, prepare_asset, standalone_image
 from utils.evo_trace import add_details, details_view, intent as trace_intent, observed, selected
@@ -40,7 +51,7 @@ def supports_view(sender):
     return "view" in params or any(value.kind == inspect.Parameter.VAR_KEYWORD for value in params.values())
 
 
-class EvoCog(commands.Cog):
+class EvoCog(GalleryCommands, commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.config = None
@@ -62,6 +73,8 @@ class EvoCog(commands.Cog):
         self._images = None
         self._image_sessions = ImageSessions()
         self._media_followups = OrderedDict()
+        self.gallery_store = GalleryStore(bot)
+        self._gallery_pending = OrderedDict()
 
     async def cog_load(self):
         self._cleanup_task = asyncio.create_task(self._cleanup(), name="evo-memory-expiry")
@@ -95,6 +108,7 @@ class EvoCog(commands.Cog):
         if member is None:
             raise EvoError("Le membre n'est plus accessible sur le serveur.")
         ctx = ToolContext(self.bot, guild, channel, member, config)
+        ctx.gallery_store = self.gallery_store
         ctx.check()
         return ctx
 
@@ -131,6 +145,9 @@ class EvoCog(commands.Cog):
 
     def _purge_references(self):
         now = time.monotonic()
+        for key, pending in tuple(self._gallery_pending.items()):
+            if pending.expires <= now:
+                self._gallery_pending.pop(key, None)
         for key, pending in tuple(self._media_followups.items()):
             if pending.expires <= now:
                 self._media_followups.pop(key, None)
@@ -258,11 +275,35 @@ class EvoCog(commands.Cog):
                 memory.last_message_id = message.id
         return parts
 
-    def _local_answer(self, question, prompt_if_empty):
-        normalized = clean(question, 1200).strip().casefold().rstrip(" !?.")
-        if not normalized and prompt_if_empty:
-            return "Je suis là 🙂 Pose-moi ta question sur Dofus Rétro ou la guilde."
-        return None
+    def _claim_trigger(self, trigger_id):
+        if trigger_id in self._seen_triggers:
+            log.debug("evo duplicate trigger_id=%s", trigger_id)
+            return False
+        self._seen_triggers[trigger_id] = None
+        while len(self._seen_triggers) > 2048:
+            self._seen_triggers.popitem(last=False)
+        return True
+
+    async def _send_help(self, ctx, kind, trigger_id, send, *, deepen=False):
+        """Je laisse les confirmations et les demandes en attente exactement où elles en sont."""
+        try:
+            await self.bot.ensure_evo_leadership()
+            await ctx.ensure_access()
+            if kind == "tools":
+                answer = tool_inventory(ctx, service=self._images, deepen=deepen)
+            else:
+                answer = {"question": QUESTION_HELP, "role": ROLE_HELP, "mention": MENTION_HELP}[kind]
+            log.debug("evo local help trigger_id=%s kind=%s", trigger_id, kind)
+            message = await send(output_text(answer, set()))
+            has_pending = any(ctx.session_key in registry for registry in (
+                self._proposals, self._media_followups, self._gallery_pending,
+            ))
+            if not ctx.ephemeral and kind != "role" and not has_pending:
+                self._remember_reply(ctx, message)
+        except EvoError as exc:
+            log.debug("evo local help refused trigger_id=%s kind=%s", trigger_id, kind)
+            if ctx.origin_message is None:
+                await send(output_text(str(exc), set()))
 
     def _cooldown_remaining(self, user_key, cooldown):
         """Une première demande n'a aucun délai ; l'horodatage zéro reste valide."""
@@ -345,20 +386,75 @@ class EvoCog(commands.Cog):
         self._cooldowns[user_key] = time.monotonic()
         return True
 
+    async def _gallery_ready(self, ctx, question, supplied, origin, previous, choice, send):
+        brief = previous.brief if previous else gallery_brief(question)
+        if not brief:
+            return True
+        if brief.known_only:
+            try:
+                entries = (await ctx.gallery_store.snapshot(ctx))["entries"]
+            except EvoError:
+                log.debug("evo optional gallery lookup unavailable")
+                return True
+            if not matching(ctx, entries, "personnage", brief.character):
+                return True
+        settings = getattr(self._images, "settings", None) or ImageConfig.from_env()
+        if not settings.enabled:
+            raise EvoError("La création d’images est désactivée par le Staff.")
+        pending = previous or GalleryPending(question, brief, time.monotonic() + ctx.config.session_seconds)
+        if previous:
+            ctx.image_requires_history = pending.requires_history
+            await ensure_image_access(ctx)
+        elif origin and getattr(origin, "reference", None):
+            cited = await reference_attachments(ctx, origin)
+            supplied = tuple({a.id: a for a in (*cited, *supplied)}.values())
+            pending.requires_history = ctx.image_requires_history
+        ctx.gallery_plan = await prepare_gallery(ctx, pending, supplied, settings.max_inputs, choice=choice)
+        if ctx.gallery_plan:
+            self._gallery_pending.pop(ctx.session_key, None)
+            return True
+        await ensure_image_access(ctx)
+        view = ResumeGallery(self, ctx.session_key, pending)
+        message = await send(pending.invitation(), **({"view": view} if supports_view(send) else {}))
+        pending.message_id = getattr(message, "id", None)
+        self._gallery_pending[ctx.session_key] = pending
+        while len(self._gallery_pending) > ctx.config.max_sessions:
+            self._gallery_pending.popitem(last=False)
+        if not ctx.ephemeral:
+            self._remember_reply(ctx, message)
+        return False
+
     async def _run(self, ctx, question, trigger_id, send, *, prompt_if_empty=False, deepen=False,
-                   attachments=(), image_mode=None, image_token=None):
+                   attachments=(), image_mode=None, image_token=None, gallery_token=None):
         """Je conserve les demandes et leurs salons sans dépasser les limites communes."""
-        if trigger_id in self._seen_triggers:
-            log.debug("evo duplicate trigger_id=%s", trigger_id)
+        if not self._claim_trigger(trigger_id):
             return
-        self._seen_triggers[trigger_id] = None
-        while len(self._seen_triggers) > 2048:
-            self._seen_triggers.popitem(last=False)
         user_key = (ctx.guild.id, ctx.member.id)
         origin = ctx.origin_message
         self._purge_references()
+        if not image_mode and (not attachments or question.strip()):
+            kind = help_request(question, prompt_if_empty=prompt_if_empty)
+            if kind:
+                await self._send_help(ctx, kind, trigger_id, send, deepen=deepen)
+                return
         followup = self._media_followups.get(ctx.session_key)
         reference = getattr(getattr(origin, "reference", None), "message_id", None)
+        waiting = self._gallery_pending.get(ctx.session_key)
+        choice = question.strip().casefold().strip("`")
+        if gallery_token and (not waiting or waiting.token != gallery_token):
+            await send("Cette demande d’image a expiré ou a déjà été reprise.")
+            return
+        retry = choice in {"reprendre", "reprendre la création", "reprends", "réessaie"}
+        if choice in {"reprendre", "reprendre la création"} and not waiting:
+            await send("Aucune création d’image en attente ici. Renvoie ta demande avec les références.")
+            return
+        if waiting and not image_mode and (gallery_token or retry
+                or any(identifier == choice for identifier, _ in waiting.choices)
+                or attachments and reference and reference == waiting.message_id):
+            question = waiting.question
+            followup = None
+        else:
+            waiting = None
         resumed = followup.resume(question, is_reply=bool(reference and reference == followup.message_id)) if followup else None
         followup_answer = question
         if resumed:
@@ -379,14 +475,23 @@ class EvoCog(commands.Cog):
         )
         ctx.media_routing_needed = bool(not image_request and not media and (attachments or intent))
         maximum = 6000 if publication else 4000 if image_request else 1200
-        if len(question) > maximum or (not question.strip() and not prompt_if_empty and not attachments):
-            await send(f"Écris une demande de 1 à {maximum:,} caractères.".replace(",", " "))
+        if len(question) > maximum:
+            log.debug("evo request too long trigger_id=%s length=%s maximum=%s",
+                      trigger_id, len(question), maximum)
+            await send(f"Ta demande dépasse la limite de {maximum:,} caractères.".replace(",", " "))
             return
         task = asyncio.current_task()
         try:
             image_identity = (tuple(getattr(item, "id", None) for item in attachments), image_token) if attachments or image_request else ()
             if not await self._admit_request(ctx, question, send, deepen, image_identity=image_identity):
                 return
+            if waiting and (self._gallery_pending.get(ctx.session_key) is not waiting
+                            or waiting.expires <= time.monotonic()):
+                await send("Cette demande d’image a expiré ou a déjà été reprise.")
+                return
+            ctx.gallery_store = self.gallery_store
+            ctx.gallery_plan = None
+            ctx.gallery_entries = ()
             self._media_followups.pop(ctx.session_key, None)
             token = followup.previous_token if resumed else getattr(previous_image, "token", None)
             supplied = tuple(attachments) or (followup.attachments if resumed else ())
@@ -411,7 +516,7 @@ class EvoCog(commands.Cog):
                         return
                     if not ctx.ephemeral and not ctx.channel.permissions_for(ctx.guild.me).attach_files:
                         raise EvoError("Le bot doit pouvoir joindre l’affiche à l’aperçu dans ce salon.")
-                    name = "reprendre_image" if media["source"] == "reprendre" or supplied else "creer_image"
+                    name = "reprendre_image" if media["source"] == "reprendre" else "creer_image"
                     selected(ctx, name)
                     try:
                         await prepare_asset(ctx, self._images_ready, self._image_sessions, media,
@@ -432,6 +537,19 @@ class EvoCog(commands.Cog):
                 previous.discard()
             async with asyncio.timeout(420):
                 await ctx.ensure_access()
+                if (waiting or intent in {"generate", "edit"} and not image_token
+                        or media and media["source"] == "generer"):
+                    if not waiting:
+                        self._gallery_pending.pop(ctx.session_key, None)
+                    pending_gallery = followup.gallery_pending if resumed else waiting
+                    if pending_gallery:
+                        log.debug("evo gallery resume supplied=%s", len(pending_gallery.supplied))
+                        pending_gallery.question = question
+                    elif previous_image:
+                        previous_image.inherit_reply_sources(ctx, source_message)
+                    if not await self._gallery_ready(ctx, question, supplied, source_message,
+                                                     pending_gallery, choice, send):
+                        return
                 if image_request:
                     images = await self._images_ready()
                     if not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
@@ -454,8 +572,8 @@ class EvoCog(commands.Cog):
                         self._image_sessions.remember(result, message)
                         self._remember_reply(ctx, message)
                         return
-                answer = self._local_answer(question, prompt_if_empty)
-                if answer is None and image_only_publication(question, media):
+                answer = None
+                if image_only_publication(question, media):
                     await self.bot.ensure_evo_leadership()
                     ctx.request_text, ctx.trigger_id = question, trigger_id
                     answer = await prepare_image_only(ctx)
@@ -509,8 +627,11 @@ class EvoCog(commands.Cog):
                         answer = "Illustration incomplète · " + failure + "\n\n" + answer
                 if (media and ctx.proposal is None and not ctx.action_receipt
                         and (getattr(ctx, "needs_clarification", False) or "?" in answer)):
+                    gallery = ctx.gallery_plan.pending if ctx.gallery_plan else None
                     self._media_followups[ctx.session_key] = MediaFollowup(
-                        question, media, supplied, source_message, token, time.monotonic() + ctx.config.session_seconds,
+                        question, media, () if gallery else supplied, source_message, token,
+                        gallery.expires if gallery else time.monotonic() + ctx.config.session_seconds,
+                        gallery_pending=gallery,
                     )
                     while len(self._media_followups) > ctx.config.max_sessions:
                         self._media_followups.popitem(last=False)
@@ -600,6 +721,7 @@ class EvoCog(commands.Cog):
             else:
                 await send("Je n'ai pas pu terminer cette recherche. Aucun appel supplémentaire n'est lancé.")
         finally:
+            ctx.gallery_plan = None
             ctx.prepare_media = None
             ctx.bind_media = None
             ctx.image_handler = None
@@ -612,7 +734,7 @@ class EvoCog(commands.Cog):
                 self._slot_changed.set()
 
     @app_commands.command(name="evo", description="Discute avec Evo, crée ou retouche une image, ou confie-lui une tâche.")
-    @app_commands.describe(question="Ta question dans ce salon, en langage naturel.",
+    @app_commands.describe(question="Écris ta demande ici. Essaie « liste tes outils » pour découvrir Evo.",
                            approfondir="Autorise un spécialiste supplémentaire dans le même budget.",
                            prive="Visible uniquement par toi si activé. Par défaut, Evo répond dans ce salon.",
                            image1="Première photo à modifier ou à intégrer au montage.",
@@ -650,6 +772,8 @@ class EvoCog(commands.Cog):
             await interaction.response.defer(thinking=True)
 
         images = tuple(item for item in (image1, image2, image3, image4) if item is not None)
+        log.debug("evo slash trigger_id=%s question_length=%s attachments=%s",
+                  interaction.id, len(question), len(images))
         options = {"attachments": images} if images else {}
         await self._run(ctx, question, interaction.id, self._interaction_sender(interaction, ctx),
                         deepen=approfondir, **options)
@@ -671,6 +795,14 @@ class EvoCog(commands.Cog):
             return
         mention = re.compile(rf"<@!?{self.bot.user.id}>")
         mentioned = mention.search(message.content) is not None
+        local = None
+        plain = PLAIN_EVO.fullmatch(message.content)
+        if plain:
+            local = help_request(plain[1] or "")
+            if not local:
+                return
+        elif not mentioned and addresses_help_role(message.guild, message.content):
+            local = "role"
         address = re.compile(r"^\s*[ée]vo(?:\s*[,!:?]\s*|\s+|$)", re.I)
         named = address.match(message.content) is not None
         question = address.sub("", mention.sub("", message.content).strip(), count=1).strip()
@@ -690,9 +822,9 @@ class EvoCog(commands.Cog):
         try:
             config = self._configuration()
             dedicated = message.channel.id in config.chat_channels
-            if not (mentioned or named or replied or dedicated):
+            if not (mentioned or named or replied or dedicated or local):
                 return
-            if dedicated and not (mentioned or named or replied) and message.content.startswith(("!", "/")):
+            if dedicated and not (mentioned or named or replied or local) and message.content.startswith(("!", "/")):
                 return
             ctx = self._context(message.guild, message.channel, message.author)
         except EvoError:
@@ -718,6 +850,10 @@ class EvoCog(commands.Cog):
 
         async with message.channel.typing():
             try:
+                if local:
+                    if self._claim_trigger(message.id):
+                        await self._send_help(ctx, local, message.id, send)
+                    return
                 images = tuple(getattr(message, "attachments", ()))
                 options = {"attachments": images} if images else {}
                 await self._run(ctx, question, message.id, send, prompt_if_empty=mentioned or named, **options)
@@ -770,6 +906,9 @@ class EvoCog(commands.Cog):
         if self.agent:
             self.agent.sessions.forget(interaction.guild.id, interaction.user.id)
         self._image_sessions.forget(interaction.guild.id, interaction.user.id)
+        for key in list(self._gallery_pending):
+            if key[0] == interaction.guild.id and key[2] == interaction.user.id:
+                self._gallery_pending.pop(key, None)
         for key in list(self._media_followups):
             if key[0] == interaction.guild.id and key[2] == interaction.user.id:
                 self._media_followups.pop(key, None)
@@ -779,7 +918,8 @@ class EvoCog(commands.Cog):
                 self._last_messages.pop(key, None)
         await interaction.edit_original_response(
             content="C'est oublié côté bot. Les messages déjà publiés sur Discord ne sont pas supprimés. "
-            "Une requête déjà envoyée au fournisseur n'est pas annulable et sa réservation reste comptée.",
+            "Une requête déjà envoyée au fournisseur n'est pas annulable et sa réservation reste comptée. "
+            "Pour retirer une capture partagée, utilise /evo-galerie supprimer.",
             allowed_mentions=NO_MENTIONS,
         )
 
@@ -835,6 +975,7 @@ class EvoCog(commands.Cog):
                 f"Taille réponse : {config.response_chars} unités UTF-16\n"
                 f"Images dans ce mois : {data.get('image_calls', 0)} appels · "
                 f"{data.get('image_used_nano', 0)/NANO:.4f} USD inclus dans le total\n"
+                f"{image_diagnostic(config, data, self._images)}\n"
                 "Compteur prudent (marge de 15 %), pas facture réelle ni montant en euros. "
                 "Il couvre /evo et les échanges avec Evo. "
                 "Aucun compteur ne peut être remis à zéro via Discord."
@@ -869,6 +1010,7 @@ class EvoCog(commands.Cog):
             budget.invalidate(reset_history=True)
         self._last_messages.clear()
         self._image_sessions.clear()
+        self._gallery_pending.clear()
         self._media_followups.clear()
         from utils.evo_private_flow import cancel_workflows
 

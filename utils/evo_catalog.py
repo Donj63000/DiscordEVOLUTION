@@ -15,7 +15,8 @@ DOMAINS = {
     "forgemagie": {"guide_fm", "ma_session_fm", "poser_rune", "candidats_exo"},
     "commandes": {"commande_discord", "commande_native", "aide_bot", "catalogue_commandes"},
     "recherche_web": {"consulter_site", "rechercher_web"},
-    "images": {"creer_image", "associer_visuel"},
+    "images": {"creer_image", "associer_visuel", "rechercher_personnage_visuel",
+               "rechercher_visuels_guilde", "rechercher_reference_jeu"},
     "publication": {"preparer_publication", "associer_visuel"},
 }
 DISCOVER = "decouvrir_outils"
@@ -55,7 +56,7 @@ def discovery_schema(domains):
         "type": "function", "name": DISCOVER, "strict": True,
         "description": "Ouvre les outils autorisés d'un domaine selon le sens de la demande, "
                        "même sans terme exact. Discord concerne les vrais membres, rôles, salons et droits. "
-                       "Découvre un autre domaine si la première recherche ne répond pas à la question.",
+                       "Réserve ce tour à la découverte. Attends les résultats avant d'appeler les outils.",
         "parameters": {"type": "object", "properties": {
             "domaine": {"type": "string", "enum": list(domains)},
         }, "required": ["domaine"], "additionalProperties": False},
@@ -63,5 +64,5 @@ def discovery_schema(domains):
 
 
 def discover(call, schema, domains):
-    group = parse_arguments(call["arguments"], schema["parameters"])["domaine"]
+    group = parse_arguments(call.get("arguments"), schema["parameters"])["domaine"]
     return domains[group]

@@ -178,6 +178,9 @@ class ToolContext:
     image_handler: object | None = None
     image_result: object | None = None
     image_requires_history: bool = False
+    gallery_store: object | None = None
+    gallery_plan: object | None = None
+    gallery_entries: tuple = ()
     publication_target: str = ""
 
     @property
