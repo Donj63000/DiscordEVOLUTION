@@ -24,8 +24,8 @@ IMAGE_TOOL = {
     "type": "function", "name": "creer_image", "strict": True,
     "description": "Génère une image réelle ou retouche les images jointes ou la dernière image de cet échange. "
                    "Utilise uniquement pour une demande explicite de création visuelle. "
-                   "Une seule image par demande. Seules les références de galerie partagées sont accessibles "
-                   "en dehors de cet échange. Le bot vérifie automatiquement les références demandées. "
+                   "Une seule image par demande. Le bot vérifie les références de galerie partagées et "
+                   "récupère l’avatar Discord uniquement en cas de demande explicite de retouche. "
                    "Pour une retouche, conserve tous les détails que le membre ne demande pas de changer.",
     "parameters": {
         "type": "object", "additionalProperties": False,
@@ -183,6 +183,11 @@ class ImageResult:
 
 async def ensure_image_access(ctx, entry=None):
     await ctx.ensure_access()
+    if ctx.avatar_member_id is not None:
+        member = ctx.guild.get_member(ctx.avatar_member_id)
+        asset = getattr(member, "guild_avatar", None) or getattr(member, "avatar", None)
+        if not member or member.bot or not asset or asset.key != ctx.avatar_key:
+            raise EvoError("L’avatar Discord a changé ou n’est plus accessible. Renvoie ta demande.")
     await validate_gallery(ctx, entry.gallery_entries if entry else ctx.gallery_entries)
     if ctx.image_requires_history or entry is not None and entry.requires_history:
         if not all(getattr(ctx.channel.permissions_for(subject), "read_message_history", False)
@@ -317,6 +322,9 @@ class ImageService:
         if not editing:
             previous = None
         selected_size, background = render_options(prompt, self.settings, previous, size=size, transparent=transparent)
+        if ctx.avatar_prompt and size in (None, "auto") and not re.search(
+                r"\b(?:format (?:portrait|paysage)|verticale?|horizontale?|1024x1536|1536x1024)\b", words(prompt)):
+            selected_size = "1024x1024"
         if (gallery and gallery.title and size in (None, "auto")
                 and not re.search(r"\b(?:carre|portrait|verticale?|square|1024x\d+)\b", words(prompt))):
             selected_size = "1536x1024"

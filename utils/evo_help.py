@@ -159,7 +159,7 @@ def tool_inventory(ctx, *, service=None, deepen=False) -> str:
     settings, reason = _image_settings(config, service)
     can_attach = ctx.ephemeral or getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False)
     if reason is None and can_attach:
-        lines.append("• **Images** · création, retouche et montage avec "
+        lines.append("• **Images** · création, retouche d’un avatar Discord ou d’une image, montage avec "
                      f"{_reference_limit(settings.max_inputs)}.")
     elif settings and settings.enabled and reason:
         lines.append("• **Images** · génération indisponible avec les réglages actuels.")

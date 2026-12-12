@@ -52,6 +52,37 @@ le premier registre, après vérification de son absence. Un registre existant o
 illisible ne peut pas être remplacé. Les confirmations administratives restent
 éphémères, tout comme celle de `/evo-oublier`.
 
+### Retoucher un avatar Discord
+
+> Evo, @Cancan reprends l’image de profil de Cancan et ajoute un Dofus Vulbis avec le chien.
+
+> Evo, ajoute une couronne à mon avatar.
+
+> /evo question:Retouche la photo de profil de Cancan en noir et blanc prive:true
+
+Evo peut retoucher une copie d’un seul avatar par demande. Le profil Discord
+reste inchangé. Mentionne le membre, donne son pseudo Discord exact et unique
+ou écris « mon avatar ». En cas d’homonymie, utilise une mention. Pour un
+personnage en jeu, demande plutôt « le personnage de Pandi ».
+
+Evo récupère l’avatar visible sur ce serveur, puis l’avatar global si nécessaire.
+Les avatars animés sont traités comme des images fixes. La retouche utilise
+directement l’avatar désigné, sans validation supplémentaire du membre.
+Les images sont envoyées à OpenAI pour la retouche. Evo ne conserve pas
+l’avatar original dans la galerie. La copie retouchée est visible dans le
+salon ou uniquement par le demandeur avec `prive:true`.
+
+Pour ajouter un objet du jeu, tu peux joindre son illustration, écrire
+« un Dofus Vulbis » ou préciser un nom avec « objet "Gelano" ». Evo privilégie
+le fichier joint puis la galerie, le wiki et les encyclopédies en ligne
+[Nokazu](https://www.nokazu.com/encyclopedie/dofus_retro/dofus) et
+[Xixou](https://xixou.io/). Seul le nom de l’objet sert à la recherche.
+Si le Staff a activé `EVO_WEB_SEARCH_ENABLED` et que le budget le permet,
+une recherche Web complémentaire peut fournir une description visuelle sourcée.
+Sans référence fiable, Evo demande uniquement le fichier manquant. Réponds
+à son message ou utilise `/evo question:reprendre image1:…` dans le même
+salon avec la même visibilité durant les 15 minutes suivantes.
+
 ### Galerie et affiches de guilde
 
 1. Le Staff lance `/evo-galerie configurer salon:#bot-discord-evolution` en
@@ -203,6 +234,7 @@ d'édition du panneau Exo bloque le partage jusqu'à resynchronisation ou réouv
 | `aide_bot` / `catalogue_commandes` | Commandes installées et autorisées, avec recherche et pagination. |
 | `rechercher_personnage_visuel` / `rechercher_visuels_guilde` / `rechercher_reference_jeu` | Noms partagés et nombres de résultats dans la galerie, sans lien de téléchargement. |
 | `creer_image` / `associer_visuel` | Création ou retouche et préparation d'une affiche à confirmer. |
+| `recuperer_avatar_discord` | Avatar du membre désigné pour une retouche explicite. Aucun lien personnel communiqué au modèle. |
 | `consulter_site` | Deux pages publiques Moon-Bot ou officielles Dofus Rétro, extraits ciblés et cache de dix minutes. |
 | `rechercher_web` | Une recherche OpenAI par demande, opt-in ; filtre Rétro ou sujet général, citations vérifiées et frais dans le registre. |
 | `demander_precision` | Demande une précision sans deuxième génération inutile. |

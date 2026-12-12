@@ -14,6 +14,7 @@ from discord.ext import commands
 
 from utils.command_policy import enabled_flag
 from utils.evo_agent import EvoAgent, MeteredModel
+from utils.evo_avatar_edit import parse_avatar_edit, wants_avatar_edit
 from utils.evo_budget import Budget
 from utils.evo_budget_store import ConsoleBudgetStore, MARKER as BUDGET_MARKER
 from utils.evo_config import EvoConfig, EvoError, NANO
@@ -22,7 +23,7 @@ from utils.evo_help import (
     image_diagnostic, tool_inventory,
 )
 from utils.evo_messages import split_messages
-from utils.evo_gallery import GalleryPending, gallery_brief, matching, prepare_gallery
+from utils.evo_gallery import GalleryBrief, GalleryPending, gallery_brief, matching, prepare_gallery
 from utils.evo_gallery_store import GalleryStore
 from utils.evo_gallery_ui import GalleryCommands, ResumeGallery
 from utils.evo_image_config import ImageConfig
@@ -196,6 +197,10 @@ class EvoCog(GalleryCommands, commands.Cog):
             raise EvoError("Le bot doit avoir la permission Joindre des fichiers dans ce salon.")
         content = ("Voici ton image." if not result.reused else "Voici la dernière image, sans nouvelle génération.")
         content += " Réponds pour la retoucher ou utilise les boutons."
+        if ctx.object_reference_sources:
+            source = ctx.object_reference_sources[0]
+            if source in ctx.sources:
+                content += f"\nRéférence de l’objet du jeu · <{source}>"
         if result.pending_usage:
             content += " Le coût exact reste à confirmer et la réservation prévue reste comptée."
         view = ImageActions(self, result.session, timeout=ctx.config.session_seconds)
@@ -386,8 +391,15 @@ class EvoCog(GalleryCommands, commands.Cog):
         self._cooldowns[user_key] = time.monotonic()
         return True
 
-    async def _gallery_ready(self, ctx, question, supplied, origin, previous, choice, send):
-        brief = previous.brief if previous else gallery_brief(question)
+    async def _gallery_ready(self, ctx, question, supplied, origin, previous, choice, send,
+                             *, avatar_edit=False):
+        if previous:
+            brief = previous.brief
+        elif avatar_edit:
+            edit = parse_avatar_edit(ctx, question)
+            brief = GalleryBrief(avatar=edit, reference=edit.reference)
+        else:
+            brief = gallery_brief(question)
         if not brief:
             return True
         if brief.known_only:
@@ -401,16 +413,26 @@ class EvoCog(GalleryCommands, commands.Cog):
         settings = getattr(self._images, "settings", None) or ImageConfig.from_env()
         if not settings.enabled:
             raise EvoError("La création d’images est désactivée par le Staff.")
+        if brief.avatar:
+            if not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
+                raise EvoError("Le bot doit avoir la permission Joindre des fichiers dans ce salon.")
+            if settings.request_nano > min(ctx.config.daily_nano, ctx.config.monthly_nano):
+                raise EvoError("La réservation d’une image dépasse le budget configuré. "
+                               "Le Staff peut vérifier les plafonds avec /evo-budget.")
+            ctx.object_reference_agent = self._ready
+            ctx.object_image_reserve = settings.request_nano
         pending = previous or GalleryPending(question, brief, time.monotonic() + ctx.config.session_seconds)
         if previous:
             ctx.image_requires_history = pending.requires_history
             await ensure_image_access(ctx)
-        elif origin and getattr(origin, "reference", None):
+        elif not brief.avatar and origin and getattr(origin, "reference", None):
             cited = await reference_attachments(ctx, origin)
             supplied = tuple({a.id: a for a in (*cited, *supplied)}.values())
             pending.requires_history = ctx.image_requires_history
         ctx.gallery_plan = await prepare_gallery(ctx, pending, supplied, settings.max_inputs, choice=choice)
         if ctx.gallery_plan:
+            if brief.avatar:
+                ctx.avatar_prompt = brief.avatar.prompt
             self._gallery_pending.pop(ctx.session_key, None)
             return True
         await ensure_image_access(ctx)
@@ -465,13 +487,17 @@ class EvoCog(GalleryCommands, commands.Cog):
         if resumed and followup.intent["operation"] == "publication" and not followup.intent["destination"]:
             media["destination"] = followup.destination(followup_answer)
         publication = publication_target(question) is not None or bool(media and media["operation"] == "publication")
+        avatar_edit = (not image_mode and not resumed and
+                       (bool(waiting.brief.avatar) if waiting else wants_avatar_edit(question)))
         previous_image = self._image_sessions.get(ctx.session_key)
         intent = image_mode or (None if publication or media else image_intent(
             question, has_inputs=bool(attachments) or getattr(origin, "reference", None) is not None,
             has_previous=previous_image is not None,
         ))
+        if avatar_edit:
+            intent = "edit"
         image_request = not publication and not media and bool(
-            image_mode or intent and standalone_image(question) or attachments and not question.strip()
+            image_mode or avatar_edit or intent and standalone_image(question) or attachments and not question.strip()
         )
         ctx.media_routing_needed = bool(not image_request and not media and (attachments or intent))
         maximum = 6000 if publication else 4000 if image_request else 1200
@@ -485,6 +511,9 @@ class EvoCog(GalleryCommands, commands.Cog):
             image_identity = (tuple(getattr(item, "id", None) for item in attachments), image_token) if attachments or image_request else ()
             if not await self._admit_request(ctx, question, send, deepen, image_identity=image_identity):
                 return
+            if avatar_edit and (publication or media):
+                raise EvoError("Demande d’abord la retouche d’un seul avatar ici. "
+                               "Tu pourras ensuite demander la publication du résultat.")
             if waiting and (self._gallery_pending.get(ctx.session_key) is not waiting
                             or waiting.expires <= time.monotonic()):
                 await send("Cette demande d’image a expiré ou a déjà été reprise.")
@@ -492,6 +521,7 @@ class EvoCog(GalleryCommands, commands.Cog):
             ctx.gallery_store = self.gallery_store
             ctx.gallery_plan = None
             ctx.gallery_entries = ()
+            ctx.trigger_id = trigger_id
             self._media_followups.pop(ctx.session_key, None)
             token = followup.previous_token if resumed else getattr(previous_image, "token", None)
             supplied = tuple(attachments) or (followup.attachments if resumed else ())
@@ -545,20 +575,23 @@ class EvoCog(GalleryCommands, commands.Cog):
                     if pending_gallery:
                         log.debug("evo gallery resume supplied=%s", len(pending_gallery.supplied))
                         pending_gallery.question = question
-                    elif previous_image:
+                    elif previous_image and not avatar_edit:
                         previous_image.inherit_reply_sources(ctx, source_message)
                     if not await self._gallery_ready(ctx, question, supplied, source_message,
-                                                     pending_gallery, choice, send):
+                                                     pending_gallery, choice, send, avatar_edit=avatar_edit):
                         return
                 if image_request:
                     images = await self._images_ready()
                     if not ctx.ephemeral and not getattr(ctx.channel.permissions_for(ctx.guild.me), "attach_files", False):
                         raise EvoError("Le bot doit avoir la permission Joindre des fichiers dans ce salon.")
-                    if intent not in (None, "retrieve"):
+                    if avatar_edit:
+                        await send("Je prépare une copie de l’avatar. Les images seront envoyées à OpenAI "
+                                   "pour cette retouche. Le profil Discord restera inchangé.")
+                    elif intent not in (None, "retrieve"):
                         await send("Je prépare ton image. Cela peut prendre quelques minutes.")
-                    trace_intent(ctx, "Préparer une image")
+                    trace_intent(ctx, "Retoucher un avatar Discord" if avatar_edit else "Préparer une image")
                     selected(ctx, "reprendre_image" if intent == "retrieve" else "creer_image")
-                    result = await images.handle(ctx, question, trigger_id, attachments=attachments,
+                    result = await images.handle(ctx, ctx.avatar_prompt or question, trigger_id, attachments=attachments,
                                                  origin=origin, mode=intent, token=image_token)
                     if isinstance(result, ImageResult):
                         observed(ctx, "reprendre_image" if result.reused else "creer_image", {"image_preparee": True})
@@ -722,6 +755,7 @@ class EvoCog(GalleryCommands, commands.Cog):
                 await send("Je n'ai pas pu terminer cette recherche. Aucun appel supplémentaire n'est lancé.")
         finally:
             ctx.gallery_plan = None
+            ctx.object_reference_agent = None
             ctx.prepare_media = None
             ctx.bind_media = None
             ctx.image_handler = None

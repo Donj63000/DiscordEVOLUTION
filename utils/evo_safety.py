@@ -181,6 +181,12 @@ class ToolContext:
     gallery_store: object | None = None
     gallery_plan: object | None = None
     gallery_entries: tuple = ()
+    avatar_member_id: int | None = None
+    avatar_key: str | None = None
+    avatar_prompt: str = ""
+    object_reference_agent: object | None = None
+    object_image_reserve: int = 0
+    object_reference_sources: tuple[str, ...] = ()
     publication_target: str = ""
 
     @property

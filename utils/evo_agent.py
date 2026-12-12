@@ -1491,7 +1491,8 @@ class EvoAgent:
                     return rendered
             elif not small_talk(question):
                 routing = question + " " + json_text(memory.brief)
-                catalogue = [tool for tool in schemas_for(routing, current_request=question)
+                avatar_context = {"ctx": ctx} if getattr(ctx, "avatar_member_id", None) else {}
+                catalogue = [tool for tool in schemas_for(routing, current_request=question, **avatar_context)
                              if (web_reason is None and limit - state["generations"] >= 3)
                               or tool["name"] != "rechercher_web"]
                 available = operations(ctx, "")
@@ -1519,7 +1520,8 @@ class EvoAgent:
                     if not any(spec["name"] == "demander_precision" for spec in catalogue):
                         catalogue.append(BY_NAME["demander_precision"]["schema"])
                 required = recap or task_requested or requires_evidence(question)
-                universe = {**available_schemas(), **{spec["name"]: spec for spec in available}, **extra}
+                universe = {**available_schemas(**avatar_context),
+                            **{spec["name"]: spec for spec in available}, **extra}
                 universe[PLAN_PUBLICATION["name"]] = PLAN_PUBLICATION
                 if callable(getattr(ctx, "bind_media", None)) and not media:
                     universe[ATTACH_VISUAL["name"]] = ATTACH_VISUAL

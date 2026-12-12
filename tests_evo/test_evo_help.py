@@ -91,6 +91,7 @@ async def test_tool_list_is_local_and_preserves_pending_work(delivery, content):
     message.reply.assert_awaited_once()
     text = delivery.published[-1].content
     assert "Mes outils" in text and "Discord" in text and "4 références" in text
+    assert "retouche d’un avatar Discord" in text
     assert "/evo-galerie personnage" in text and "références du jeu" in text
     assert "/evo-galerie importer" not in text
     assert "Staff" not in text and "Build" not in text and "recherche Web" not in text
@@ -150,6 +151,17 @@ async def test_inventory_uses_available_modules_permissions_and_settings(deliver
     answer = delivery.published[-1].content
     assert "Staff" not in answer and "annuaire des artisans" not in answer
     assert "recherche Web" not in answer and "création, retouche" not in answer
+    assert "avatar Discord" not in answer
+    delivery.agent.answer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_no_avatar_editing_in_inventory_when_images_are_disabled_or_unfunded(delivery, enabled):
+    delivery.service.settings = ImageConfig(enabled=enabled)
+    delivery.cog.config = replace(delivery.settings, daily_nano=120_000_000)
+    await delivery.cog.evo.callback(delivery.cog, delivery.interaction(506), "liste tes outils")
+    assert "avatar Discord" not in delivery.published[-1].content
     delivery.agent.answer.assert_not_awaited()
 
 

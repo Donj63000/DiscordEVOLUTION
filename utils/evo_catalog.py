@@ -1,6 +1,7 @@
 from utils.evo_safety import parse_arguments
 
 
+AVATAR_TOOL = "recuperer_avatar_discord"
 DOMAINS = {
     "discord": {"membre_discord", "membres_discord", "roles_discord", "membres_role_discord",
                 "salons_discord", "salon_discord", "serveur_discord", "membres_ecriture_discord"},
@@ -15,7 +16,7 @@ DOMAINS = {
     "forgemagie": {"guide_fm", "ma_session_fm", "poser_rune", "candidats_exo"},
     "commandes": {"commande_discord", "commande_native", "aide_bot", "catalogue_commandes"},
     "recherche_web": {"consulter_site", "rechercher_web"},
-    "images": {"creer_image", "associer_visuel", "rechercher_personnage_visuel",
+    "images": {"creer_image", "associer_visuel", AVATAR_TOOL, "rechercher_personnage_visuel",
                "rechercher_visuels_guilde", "rechercher_reference_jeu"},
     "publication": {"preparer_publication", "associer_visuel"},
 }

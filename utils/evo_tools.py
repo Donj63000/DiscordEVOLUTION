@@ -18,6 +18,7 @@ from utils.drop_calculator import (
     DropRule, ProspectingSettings, format_percent, item_drop_rule,
     personal_rate, rate_bounds, source_count, threshold_met,
 )
+from utils.evo_catalog import AVATAR_TOOL
 from utils.evo_config import EvoError
 from utils.evo_gallery import TOOLS as GALLERY_TOOLS, search_gallery
 from utils.evo_jobs import JobDirectory, artisan_question, canonical_job
@@ -161,6 +162,10 @@ TOOLS = [
     tool("demander_precision", "Une seule question courte si une information indispensable manque.",
          {"question": text(maximum=250)}, "both"),
 ]
+TOOLS.append(tool(
+    AVATAR_TOOL, "Confirme uniquement la disponibilité de l’avatar Discord déjà préparé "
+    "pour cette retouche. Le membre est fixé par la demande vérifiée.", {}, "guild",
+))
 TOOLS.extend(build_tool_definitions(tool, text, number, choice, array))
 TOOLS.extend({"domain": "guild", "schema": schema} for schema in NATIVE_READS.values())
 BY_NAME = {spec["schema"]["name"]: spec for spec in TOOLS}
@@ -170,13 +175,29 @@ MUTATING_TOOLS = frozenset({
 })
 
 
-def available_schemas():
+def _avatar_ready(ctx: ToolContext) -> bool:
+    """Seule la référence préparée pour cette demande peut ouvrir l'outil au modèle."""
+    identifier = getattr(ctx, "avatar_member_id", None)
+    if type(identifier) is not int or not 0 < identifier < 2 ** 64:
+        return False
+    try:
+        ctx.check()
+    except EvoError:
+        log.debug("evo avatar reference unavailable reason=access")
+        return False
+    member = ctx.guild.get_member(identifier)
+    return member is not None and not member.bot
+
+
+def available_schemas(ctx: ToolContext | None = None):
     builds = build_flag("BUILD_AI_ENABLED") and build_available()
+    avatar = ctx is not None and _avatar_ready(ctx)
     return {name: definition["schema"] for name, definition in BY_NAME.items()
-            if builds or name not in BUILD_TOOL_NAMES}
+            if (builds or name not in BUILD_TOOL_NAMES) and (name != AVATAR_TOOL or avatar)}
 
 
-def schemas_for(question: str, *, current_request: str | None = None) -> list[dict]:
+def schemas_for(question: str, *, current_request: str | None = None,
+                ctx: ToolContext | None = None) -> list[dict]:
     """Je fournis les outils du sujet courant et garde un repli lorsque le sujet est inconnu."""
     request = question if current_request is None else current_request
     if is_writing_request(request):
@@ -234,6 +255,8 @@ def schemas_for(question: str, *, current_request: str | None = None) -> list[di
             selected.update(BUILD_TOOL_NAMES)
     else:
         selected.difference_update(BUILD_TOOL_NAMES)
+    if ctx is not None and _avatar_ready(ctx):
+        selected.add(AVATAR_TOOL)
     selected.update({"aide_bot", "demander_precision", "rechercher_web"})
     log.debug("evo tool catalogue selected count=%s", len(selected))
     return [spec["schema"] for spec in TOOLS if spec["schema"]["name"] in selected]
@@ -853,6 +876,14 @@ class EvoTools:
             elif any(key in name for name in keys):
                 approximate.append(member)
         return (exact or approximate)[:6]
+
+    async def do_recuperer_avatar_discord(self, ctx):
+        await ctx.ensure_access()
+        ready = _avatar_ready(ctx)
+        log.debug("evo avatar reference ready=%s", ready)
+        if not ready:
+            raise EvoError("Aucun avatar Discord disponible pour cette retouche.")
+        return {"statut": "Avatar Discord prêt pour la retouche."}
 
     async def do_membre(self, ctx, nom):
         members = self.members_matching(ctx, nom)
